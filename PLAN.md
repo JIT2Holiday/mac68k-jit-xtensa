@@ -253,17 +253,58 @@ A 512×342 1bpp framebuffer is carved from the top of RAM.
    Triple-differential (JIT vs interp vs mini vMac) is SOP after any
    JIT-affecting change — see `memory/triple-differential.md`.
 
+7. **M7 — real ESP32-S3 hardware (M5Stack PaperS3)** ✅ the JIT and the
+   interpreter both boot System 6.0.5 to the Finder on silicon. This took the
+   design from "host-simulated + qemu-reviewed" to "running on a real LX7":
+
+   - **Silicon-only JIT correctness.** The `#if ESP_PLATFORM` path had never
+     executed natively. Two bug classes the in-tree simulator structurally
+     can't catch: instruction-memory coherence (a missing `ISYNC` after codegen,
+     surfacing only under code-cache eviction pressure) and the windowed/CALL0
+     register-window ABI (CALL8 helper bridges clobbering `R_SR` / a8–a15). Both
+     fixed under `ESP_PLATFORM` guards; host behaviour unchanged.
+
+   - **Memory-budget JIT.** ESP32-S3 can't execute from PSRAM and caps IRAM-exec
+     at ~180 KB, far below the System/Finder working set. The cache grew a second
+     tier: an L1 IRAM arena of compiled blocks plus a PSRAM-resident **L2
+     byte-cache** of finished, position-independent machine-code bytes. An L1
+     miss *rehydrates* (memcpy + isync) from L2 instead of recompiling, and a
+     hotspot gate keeps run-once code interpreted. Blocks were made
+     position-independent and ~2× smaller (a shared literal table loaded via
+     `R_CPU` instead of a per-block `l32r` pool), so rehydrate is cheap and L1
+     holds more. Net: relocation boot ~55× faster; steady-state ~16.9 MHz.
+
+   - **Toolbox-trap HLE** (`core/tb_traps.c`). Orthogonal to the JIT: intercept
+     hot Macintosh A-line traps before the 68000 exception and run them in native
+     C, skipping the ROM dispatcher (and, for reimplemented traps, the ROM
+     handler). Compile-time optional, hooked in both engines.
+
+   - **Board I/O + interpreter.** e-ink panel + GT911 touch on core 1, SD-streamed
+     disks (guest images never live in RAM). The interpreter was also sped ~2.5×
+     — all in portable `core/`, so the JIT's interp fallback benefits too.
+
+   See `boards/papers3/README.md` and `MEM.md` for the board port and the
+   on-device memory map.
+
 ## 7. What's left
 
-Real-hardware deployment is the dominant remaining work. The M6.54
-chaining + M6.62 cross-block reg cache + M6.63 eviction-policy choice
-are all coded and host-tested but only code-reviewed on ESP32 —
-because the in-tree Xtensa simulator can't follow a JX out of the
-current block's code memory. Measuring on real ESP32-S3 hardware is
-the next concrete step.
+Real-hardware deployment **has happened** (M7, above): the JIT and interpreter
+both boot System 6.0.5 to the Finder on the PaperS3, and native chaining /
+cross-block reg cache / eviction policy are now measured on silicon, not just
+host-reviewed. The remaining on-device levers:
 
-The three structural items remaining (see the "High-gain backlog"
-section of STATUS.md for the full discussion):
+- A guest **working set larger than the 128 KB L1 arena** still thrashes L1↔L2
+  during load/relocation phases (Missile Command, the System-6 INIT burst). The
+  lever is reducing L1↔L2 churn (smaller blocks, better admission), not a bigger
+  arena — IRAM-exec is capacity-bounded. The relocation phase also stays
+  interpreter-bound on one un-emittable CMP+Bcc.W fusion pattern (a size-predictor
+  abort that correctly disables the fusion rather than risk a wrong skip-distance).
+- **More Toolbox-trap HLE** has diminishing returns past the generic dispatcher
+  (the trap profile is already flat); the next-biggest traps need either the
+  Memory/Resource managers or a per-app `thePort`.
+
+Host-cost-model micro-optimisations still in the backlog (see the "High-gain
+backlog" section of STATUS.md for the full discussion):
 
 1. **Per-helper CCR-read/write masks** — the most tractable next item.
    Today every helper bridge forces an `emit_sr_flush` before and an

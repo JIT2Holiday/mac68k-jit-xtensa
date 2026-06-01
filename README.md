@@ -10,6 +10,30 @@ mirrors the design of the sister project [`gb-jit-xtensa`](https://github.com/JI
 (a Game Boy JIT), reusing its Xtensa encoder, code cache and host Xtensa
 simulator.
 
+## On real hardware — M5Stack PaperS3
+
+Beyond the host simulator, the emulator **boots System 6.0.5 to the Finder
+desktop on a real ESP32-S3** — the [M5Stack PaperS3](boards/papers3/README.md)
+(4.7″ 960×540 e-paper, 8 MB PSRAM, 16 MB flash) — under both the interpreter and
+the Xtensa JIT, faster than a real 7.83 MHz Mac Plus once warm.
+
+- **Interpreter ~2.5× → ~10 MHz** compute-bound (portable `core/` work that also
+  speeds the JIT's interp fallback).
+- **JIT ~16.9 MHz steady-state.** Bringing the `#if ESP_PLATFORM` JIT path up on
+  silicon fixed bugs the host simulator can't see (missing `ISYNC`,
+  `R_SR`-across-the-CALL8-bridge) and made the System-6 relocation boot ~55×
+  faster with a PSRAM **L2 byte-cache** (evicted blocks rehydrate instead of
+  recompiling) plus a 128 KB adaptive IRAM arena.
+- **e-ink display + GT911 touch** (track-pad + button), disks streamed
+  on-demand from the SD card (a 1 GB Infinite HD never touches RAM).
+- **Toolbox-trap HLE** (`core/tb_traps.c`) — native dispatch of the ROM A-line
+  trap path plus hot Toolbox routines, ~1.2–1.4× on real Mac apps.
+
+See [`boards/papers3/README.md`](boards/papers3/README.md) for the board port,
+[`MEM.md`](MEM.md) for the on-device memory map, and the *PaperS3* section of
+[`STATUS.md`](STATUS.md) for the per-commit progression. The numbers below are
+the **host** JIT-vs-interp cost model, a separate (machine-independent) metric.
+
 ## Headline numbers (host, JIT vs interp)
 
 State at **M6.243**. Eight bench targets exercise distinct opcode mixes

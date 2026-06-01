@@ -7,12 +7,18 @@ be supplied separately before the firmware will build or run:
 
 | File | Role |
 |------|------|
-| `main/epd_panel.{c,h}` | low-level ED047TC1 driver (esp_lcd i80 + bit-banged gate) |
-| `main/eink.{c,h}` | the core-1 drawing thread (splash, windowed view, status bar, 1-field/frame driver) |
+| `main/msg_panel.{c,h}` | low-level ED047TC1 driver (esp_lcd i80 + bit-banged gate) |
+| `main/msg.{c,h}` | the core-1 drawing thread (splash, windowed view, status bar, 1-field/frame driver) |
+
+> **Naming note:** these were `epd_panel.{c,h}` / `eink.{c,h}` before commit
+> `8c5e0ab`, which renamed the default e-paper driver to `msg` (files + the
+> `eink_start`→`msg_start`, `eink_request_global_refresh`→`msg_request_refresh`
+> API). The low-level panel primitives kept their `epd_panel_*` names; only the
+> file is now `msg_panel.h`.
 
 Everything else (battery sensing, the touch→mouse driver, the board config,
 the emulator) is here; only the four files above are withheld. `app_main.c`
-calls into `eink.h`, and `eink.c` calls into `epd_panel.h`, so all four are
+calls into `msg.h`, and `msg.c` calls into `msg_panel.h`, so all four are
 needed to link.
 
 ## How to obtain it
@@ -24,23 +30,23 @@ Pick whichever applies to you:
   M5Stack PaperS3 panel is driven exactly the way M5Stack's own firmware and
   the Modos "Smooth Graphics" / `paperboy` reference drive it.
 - **You don't.** Contact the maintainer of this branch for the files, or
-  implement your own `epd_panel.{c,h}` against the contract below using your
+  implement your own `msg_panel.{c,h}` against the contract below using your
   panel's datasheet. The pin map is already in `main/board_papers3.h`
   (`BOARD_EPD_*`), and the build wires `esp_lcd` for the i80 bus.
 
-Drop the two files into `main/`. They are git-ignored, so they will not be
+Drop the four files into `main/`. They are git-ignored, so they will not be
 committed by accident.
 
 ## API contract
 
-`eink.c` includes `epd_panel.h` and calls the functions below. Implement these
+`msg.c` includes `msg_panel.h` and calls the functions below. Implement these
 and the firmware builds unchanged. Drive model: each panel "field" sends every
 row once, with a 2-bit code per pixel; driving a pixel across several fields
 moves it toward black or white. Grayscale / anti-ghosting is the caller's job
-(in `eink.c`), so the driver only needs these primitives.
+(in `msg.c`), so the driver only needs these primitives.
 
 ```c
-/* epd_panel.h */
+/* msg_panel.h */
 #define EPD_PANEL_W       960   /* native panel width  (landscape) */
 #define EPD_PANEL_H       540   /* native panel height (landscape) */
 
@@ -58,16 +64,25 @@ void      epd_panel_row_send(void);    /* latch + advance one gate line, DMA the
 void      epd_panel_frame_end(void);   /* trailing dummy line + wait for DMA to drain */
 ```
 
-`app_main.c` includes `eink.h` and calls:
+`app_main.c` includes `msg.h` and calls:
 
 ```c
-/* eink.h */
+/* msg.h */
 struct mac_mem; struct m68k_cpu;
 /* Launch the core-1 drawing thread (panel init, splash, live view). `engine`
  * is a short label ("JIT"/"INT") shown in the status bar. Blocks until the
  * splash is drawn, then returns; the draw loop keeps running on core 1. */
-bool eink_start(struct mac_mem *mem, struct m68k_cpu *cpu, const char *engine);
+bool msg_start(struct mac_mem *mem, struct m68k_cpu *cpu, const char *engine);
+
+/* Request one full black/white de-ghost refresh (status-bar tap). */
+void msg_request_refresh(void);
+/* Toggle the display-heal flash that clears ghosting/burn-in (top-edge tap). */
+void msg_toggle_heal(void);
 ```
+
+`touch.c` also calls `msg_request_refresh()` (status-bar tap) and
+`msg_toggle_heal()` (top-edge tap); a stub for each is enough to link if you
+don't implement the refresh/heal behavior.
 
 Expected behavior:
 
@@ -81,7 +96,7 @@ Expected behavior:
 - Row code packing must match the source-driver order; in the reference, each
   input byte of an MSB-first 1-bpp row expands to two code bytes via a nibble
   lookup (`out[2b] = lut[hi_nibble]`, `out[2b+1] = lut[lo_nibble]`), with the
-  black/white codes placed per the table above. `eink.c` assumes this exact
+  black/white codes placed per the table above. `msg.c` assumes this exact
   packing when it builds rows.
 
 ## Pin map (from `board_papers3.h`)

@@ -5,6 +5,192 @@
 > across the 68000 ISA, plus the trajectory-safety-aware shopping list
 > for further inline arms.
 
+## PaperS3 — on-silicon deployment (post-M6.252) 🎯
+
+The whole emulator now runs on a real **M5Stack PaperS3** (ESP32-S3, 8 MB octal
+PSRAM, 16 MB flash, 4.7″ 960×540 e-paper). The bench rotation below is the
+machine-independent host JIT cost model; this section is the on-hardware record.
+Both engines boot System 6.0.5 to the Finder, faster than a real 7.83 MHz Mac
+Plus once warm. Newest first.
+
+### Toolbox-trap HLE (`485824c`, `ea4e17e`)
+
+`core/tb_traps.{c,h}` intercepts Macintosh A-line traps before the 68000
+exception and serves the hot ones natively, skipping the ROM vector-10 trap
+dispatcher and (for reimplemented traps) the ROM handler:
+
+- Generic native dispatch of the ROM Toolbox dispatcher (reads the live `0xC00`
+  table, jumps to the handler with the correct return frame, preserving
+  D1/D2/A2) + full native `EmptyRgn` / `HLock` / `HUnlock` (`485824c`), then
+  `PtInRgn` (`ea4e17e`; rect-bbox fast path, non-rect/NIL fall through to the
+  generic dispatch).
+- **~1.2–1.4× faster Missile Command** gameplay measured by wall-clock trap rate.
+  Guest-MHz is unchanged: the HLE *removes* emulated cycles rather than emulating
+  faster, so traps/sec is the correct metric, not MHz.
+- Verified framebuffer byte-identical to the ROM path on host (`--interp` and
+  `--jit`), including 100 M cycles of a Missile Command snapshot; PtInRgn value
+  logic checked against an independent half-open bbox test on 24 real game inputs
+  (0 mismatches).
+- Compile-time optional (`-DM68K_TB_HLE=0`), runtime A/B (uart `B`), hooked in
+  both `m68k_step` and `m68k_jit_aline_trap` (so it applies under interp and JIT).
+- The dispatcher HLE flattened the trap profile (top handler <0.7%), so further
+  per-trap HLE has diminishing returns; the biggest remaining traps need the
+  Memory/Resource managers (`0xA924` = NewHandle+GetResource) or a per-app
+  `thePort` (SetPort/GetPort).
+
+Also in `485824c`: adaptive L1-arena sizing from the free EXEC heap; a per-block
+exec-counter + frequency-protected LRU eviction; a statistical PC/trap-word
+profiler in PSRAM (uart `P`); live threshold/budget tuning (uart `t`/`g`); and a
+framebuffer dump that no longer blocks the run loop if the serial reader drops.
+
+### JIT L1 arena 44 → 128 KB (e-ink buffers → PSRAM)
+
+The JIT L1 IRAM arena is limited by the largest *contiguous* free EXEC block, not
+total internal SRAM. Moving the e-ink field buffers out of internal `.bss` and
+into PSRAM (`heap_caps_calloc(MALLOC_CAP_SPIRAM)`, panel-oriented point-to-point
+layout that touches only changed columns — so no contention return) freed ~254 KB
+internal, raising the contiguous-EXEC ceiling from 47,104 B to 172,032 B. The
+adaptive sizer now lands a **128 KB** L1 (was 44 KB). See `MEM.md`.
+
+### JIT reset-storm fix (`485824c`)
+
+During System-6 relocation the on-board JIT showed `rst` (arena resets) of
+350–758 per 3 s window, dropping below the interpreter. Root cause was *not* arena
+exhaustion: an emit-**overflow** (a block that can't be emitted — the fused
+CMP+Bcc.W size-predictor self-check at `jit/codegen.c`) returned NULL, which
+`get_block_impl` misread as "arena full" → full wipe → retry → infinite wipe loop
+on that PC, trashing every other cached block each round (plus a NULL-block deref
+crash). Fixed with a `g_compile_overflow` flag (wipe only on genuine arena-full;
+overflow blocks interp-fall-back) and a NULL-block chain-link guard. Result
+(board, verbatim): `rst` 754/574/491/… → **0 everywhere**, no crash; steady-state
+16.525 → 16.909 MHz. The relocation phase stays interpreter-bound on the
+un-emittable CMP+Bcc.W pattern (a correct safety abort, not a regression).
+
+### Relocation boot ~55× faster (`f686b78`)
+
+The JIT booted but took ~10 min: the System-6 relocation/INIT phase collapsed to
+~0.037 MHz. Split perf counters on hardware showed it was **not** self-modifying
+code (true SMC == 0) but pure LRU-eviction thrash — the genuinely-hot working set
+(~27k distinct blocks / 2 M cycles, several MB of generated code) is ~40× the
+96 KB IRAM arena, so blocks were compiled → evicted → recompiled forever (~73% of
+host cycles). ESP32-S3 can't execute from PSRAM and IRAM-exec caps at ~180 KB, so
+capacity can't be bought. Fixes:
+
+1. **Reset hotness on drop** — the hotspot gate's per-PC counter was
+   monotonic-saturating, so an evicted block recompiled on first re-sight. Reset
+   it so run-few-times code stays interpreted (~6× alone).
+2. **PSRAM L2 byte-cache** — a block's finished, position-independent machine-code
+   bytes are stored once in a PSRAM-resident LRU cache; on eviction the IRAM copy
+   is dropped but the bytes survive, so a re-dispatch *re-copies* into a fresh
+   IRAM slot (memcpy + isync) instead of recompiling. Keyed by pc_start; an FNV
+   content-hash guards against a self-modifying guest rehydrating stale code.
+3. **O(1) eviction** — an intrusive LRU list + reverse chain-edge list replace the
+   two O(N) victim/chain-clear sweeps.
+
+Result: relocation 0.037 → ~2.0 MHz mean (~55×); boot-to-desktop ~600 s → ~110 s;
+steady-state desktop/apps ~10–12 MHz. Hotness map shrunk 2 MB → 1 MB to make PSRAM
+room for L2.
+
+### Shared JIT literal table (`8d3486a`)
+
+The per-block literal pool (45 entries = 180 B) was ~half of a ~380-byte block,
+yet almost all of it is session-invariant (helper pointers, RAM/ROM base+bounds).
+Moved the invariants into `cpu->jit_lit[]`, loaded from generated code via
+`l32i R_CPU, OFF+id*4` instead of a per-block-pool `l32r`. `R_CPU` is a runtime
+pointer, so blocks stay relocatable-by-memcpy (L2 rehydrate to any IRAM slot still
+works with no relocation patching); the pool shrinks 180 → 8 bytes. Measured on
+hardware: blocks ~2× smaller → the L2 rehydrate copy halves and L1 holds ~2× more.
+Worst relocation window 0.81 → 1.25 MHz (+53%), relocation mean 2.07 → 2.94 MHz
+(+42%), boot-to-desktop ~114 s → ~82 s.
+
+### FASTGEN investigation + block-struct pool (`df6c4bb`)
+
+A CCOUNT sub-profiler in `m68k_compile_block` showed the bulk relocation (~2 MHz)
+is *rehydrate*-bound, not compile-bound — each rehydrate costs ~10k host cycles
+reading the ~400-byte block back from PSRAM, near-fundamental for an L2-in-PSRAM
+design. Shipped the both-regime win: a block-struct pool (removes ~50k+
+calloc/free heap ops per window). Prefetch evaluated and left OFF (single core
+shifts compile work in time; over-speculation caused recompiles).
+
+### Two silicon-only JIT bugs — "Welcome to Macintosh" stall (`dc25e3d`)
+
+The JIT hung at the Welcome screen on hardware while the interpreter (and the host
+JIT-via-simulator) booted fully. Both bugs are masked by the host because it runs
+generated code through the Xtensa *simulator* rather than executing it natively:
+
+1. **Missing `ISYNC` after codegen** (`jit/codecache.c`). The LX7 instruction-
+   fetch unit prefetches ahead; the ISA requires an `ISYNC` after modifying
+   instruction memory. When the LRU cache recompiled into a recently-executed
+   slot, the fetch pipeline served stale prefetched bytes. Only fires under
+   eviction pressure — which is why the small-working-set qemu self-test passed.
+2. **Missing `R_SR` reload after the CALL8 helper bridge** (`jit/codegen.c`). The
+   windowed CALL8 bridge clobbers a8..a15 (incl. R_SR / a14); the host-only
+   "skip the SR flush/reload when the helper doesn't touch sr" optimisation is
+   invalid on silicon. A helper such as MOVEM left R_SR holding bridge garbage →
+   corrupt SR high byte → bogus S-bit → wild jump to PC=0 → line-F exception storm
+   at the Welcome screen. Fixed by always flushing/reloading R_SR across the bridge
+   on `ESP_PLATFORM`.
+
+Plus gated debug tooling (off by default): `JIT_DBG_TRACE`, `JIT_DBG_NOCHAIN`,
+uart `e` (exception/A7/SR/block post-mortem) and `r <addr> <len>` RAM dump.
+
+### Interpreter ~2.5× → ~10 MHz (`d9af58f`, `39fdce1`, `43ecf89`)
+
+Steady-state compute-bound interp 4 → 10.13 MHz, all in portable `core/` so the
+JIT's interp fallback benefits too:
+
+- inline the decode/flag helpers (`ea_decode`/`ea_read`/`ea_write`/`set_flags_*`/
+  `cond_true`) — `ea_decode`'s out-of-line 16-byte struct return was the top cost
+- a fetch page-cache (`cpu->fetch_page/host/overlay`) — sequential opcode/operand
+  fetches skip `mac_ptr_fast`'s region decode; SMC-safe
+- batch `mac_mem_tick`/poll/sony every `M68K_TICK_BATCH=256` guest cycles
+- power-of-2 `ram_mask`/`rom_mask` replace the per-access modulo divide; inline
+  `mac_*_fast` RAM/ROM accessors; `M68K_HOT` (IRAM) on the hot path; 32 KB I-cache
+- `do_movem` inlined + `_fast` accessors: boot RAM-test window 1.56 → 2.66 MHz,
+  steady 10.13 → 10.45; aligned native-word `mac_read32/write32_fast` (with
+  `__builtin_bswap32`, guarded — Xtensa traps on unaligned `l32i`): 2.66 → ~3.1 MHz,
+  steady 10.47.
+
+A decoded-instruction cache was tried 3 ways and reverted (net-negative for this
+switch interpreter).
+
+### e-ink display + touch + battery (`4c38619` …) and the PSRAM-contention fix
+
+Direct ED047TC1 driver (`esp_lcd` i80 + bit-banged gate), a baseline-JPEG
+grayscale splash, a windowed local-refresh view of the 512×342 guest framebuffer
+rotated onto the portrait panel, a bottom status bar (engine + emulator MHz +
+panel FPS + battery), a GT911 touch→Mac-mouse driver (track-pad + button circle)
+on core 1, battery sensing. The closed driver (`msg.{c,h}` / `msg_panel.{c,h}`,
+ex-`eink`/`epd_panel`, renamed `8c5e0ab`) stays gitignored — see
+`boards/papers3/GET_EPD.md`.
+
+- **PSRAM-bus contention** was the dominant early slowdown: the original strided
+  panel-buffer access (5 panel-res buffers + a 64 KB memcmp + per-pixel counter
+  per field) churned ~21–90 MB/s of the shared octal-PSRAM bus, stalling the
+  emulator — worst-case compute-bound **0.877 MHz with e-ink ON vs 2.484 MHz OFF**
+  (~2.8×). Fixed by the panel-oriented point-to-point layout that diffs/drives only
+  changed columns, plus making the e-ink task the top *application* priority on
+  core 1 at a steady 30 fps `vTaskDelayUntil` cadence (`d588448`). Moving the
+  buffers to PSRAM (above) keeps that cache-friendly access while freeing internal
+  SRAM for the JIT.
+- Status-bar tap → global de-ghost refresh (`a3bf089`); an experimental continuous
+  BB/WW hold-drive behind `-DBOARD_EINK_HOLD_DRIVE=1` (default off); FastEPD wired
+  as an optional driver `-DBOARD_USE_FASTEPD=1` (`e9c231e` / `311598d` / `e6faff6`)
+  with the custom `msg` driver as the default.
+
+### Headless board port (`db17ee9`) + touch snappiness (`ccaac1b`)
+
+ESP-IDF firmware: boots a Mac Plus on the Xtensa JIT with the ROM embedded in
+flash and the hard disks streamed on-demand from the FAT32 SD card (the 1 GB
+Infinite HD never touches RAM, via `core/sony.{c,h}`'s additive streaming
+backend). USB-Serial-JTAG remote control (base64 screen dump + mouse/keyboard
+injection), a qemu interp-vs-JIT self-test, and an on-device interp/JIT lock-step
+debug mode. The `#if ESP_PLATFORM` JIT path was fixed to build/run on silicon
+(enter_block signature, full-prologue dispatcher entry). Touch latency
+(`ccaac1b`): `app_main` pushed cursor/input to the guest only once per
+2,000,000-cycle chunk (~190 ms); capped at 150k cycles (~14 ms) so the mouse
+tracks at ~60–100 Hz; touch task back above the e-ink task (prio 11 > 10).
+
 ## Performance evaluation — bench targets table
 
 The full bench rotation (post-M6.205) covering every workload the JIT
@@ -56,9 +242,9 @@ fire. Even with `--ram-mb 12` the Mac Plus ROM crashes during boot
 because it doesn't expect >4 MB.
 
 Pivot for the bench rotation: instead of MacBench, the new
-**thinkc-bullseye** target (#8 above, 2.222 lx7/cyc, 2.1M
-real_helpers/100M) serves a similar "rich opcode mix" role with
-genuinely running Mac code.
+**thinkc-bullseye** target (#8 above, 2.155 lx7/cyc, 985K
+real_helpers/100M after the M6.236–M6.243 sweep) serves a similar
+"rich opcode mix" role with genuinely running Mac code.
 
 ### THINK C IDE — full end-to-end DONE 🎯
 

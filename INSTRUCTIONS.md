@@ -13,6 +13,15 @@ translation strategy used. The Mac Plus is plain MC68000 — no
 68010/020+ extensions (BFEXTU, MOVES, divs.l etc.) — so the table
 below is the complete ISA target.
 
+> **PaperS3 note:** on the board, the Toolbox-trap HLE (`core/tb_traps.c`) sits
+> *above* this instruction map. It intercepts line-A (Toolbox/OS) traps before
+> the 68000 exception, so the hottest Toolbox calls — the ROM trap dispatcher
+> plus native `EmptyRgn`/`PtInRgn`/`HLock`/`HUnlock` — are served in C and never
+> reach per-instruction translation. The interpreter's own accessor
+> optimisations (the ~2.5× `core/` speedup) are likewise transparent here: they
+> change `m68k_step`'s speed, not the JIT's opcode coverage. This document still
+> describes the complete JIT ISA target.
+
 > If you're hunting for a hot helper to inline, **search this file first**:
 > the "m68k_step" rows are the remaining opportunities. The "inline-pure"
 > ones are immune to the M6.66 trajectory trap (see

@@ -17,6 +17,62 @@ driven on core 1, asynchronously.
 5. Resets the 68000 and runs it (interpreter by default; JIT optional),
    hot-inserting drive 2 once the desktop is up.
 
+## Performance & on-silicon optimizations
+
+Boots System 6.0.5 to the Finder on real hardware under both engines, faster
+than a real 7.83 MHz Mac Plus once warm. The work that got it there (full
+per-commit detail in [`../../STATUS.md`](../../STATUS.md)):
+
+- **Interpreter ~2.5× → ~10 MHz** (`d9af58f`, `39fdce1`, `43ecf89`; all in
+  portable `core/`, so the JIT's interp fallback benefits too): force-inlined
+  decode/flag helpers, a fetch page-cache, batched peripheral servicing (every
+  256 guest cycles), power-of-2 address masking, inline RAM/ROM accessors, a
+  32 KB I-cache, and aligned native-word MOVEM accessors. Steady compute-bound
+  ~10.5 MHz; the boot RAM-test window 1.56 → ~3.1 MHz.
+
+- **Xtensa JIT on silicon.** The `#if ESP_PLATFORM` JIT path had never run on
+  hardware; bring-up surfaced silicon-only bugs the host simulator can't see
+  (missing `ISYNC` after codegen; missing `R_SR` reload across the CALL8 helper
+  bridge — the "Welcome to Macintosh" stall, `dc25e3d`). The boot was then made
+  **~55× faster** (`f686b78`): the System-6 relocation phase was thrashing the
+  IRAM arena (recompile-on-evict), fixed with a **PSRAM L2 byte-cache** (evicted
+  blocks rehydrate by `memcpy` instead of recompiling), hotness-reset-on-drop,
+  and O(1) eviction. A **shared literal table** (`8d3486a`) shrank blocks ~2×
+  (worst relocation window +53%). Steady-state desktop/apps run **~16.9 MHz** vs
+  the ~10.3 MHz interpreter.
+
+- **JIT L1 arena 44 → 128 KB.** Moving the e-ink field buffers from internal
+  SRAM to PSRAM (point-to-point, dirty-column-only access) freed ~254 KB
+  internal, raising the contiguous-EXEC ceiling from 47 KB to 172 KB, so the
+  adaptive sizer lands a 128 KB L1 (see [`../../MEM.md`](../../MEM.md)).
+
+- **e-ink PSRAM-bus contention** was the dominant emulator slowdown early on:
+  the original strided panel-buffer access throttled the shared octal-PSRAM bus
+  up to ~2.8×. Fixed by the panel-oriented point-to-point buffer layout that
+  drives only changed columns per frame, plus making the e-ink task the top
+  *application* priority on core 1 at a steady 30 fps `vTaskDelayUntil` cadence.
+
+- **Toolbox-trap HLE** (`core/tb_traps.c`) — see below.
+
+## Toolbox-trap HLE
+
+`core/tb_traps.c` intercepts Macintosh Toolbox/OS A-line traps *before* the
+68000 exception and serves the hot ones in native C, skipping the ROM trap
+dispatcher and (for the reimplemented traps) the ROM handler entirely. The
+dominant win is a **generic native dispatch** of the ROM vector-10 trap
+dispatcher (it reads the live `0xC00` Toolbox table and jumps to the handler
+with the right return frame); on top of that, `EmptyRgn`, `PtInRgn`, `HLock` and
+`HUnlock` run fully native. **~1.2–1.4× faster Missile Command** gameplay
+measured by wall-clock trap rate — guest-MHz is unchanged, because the HLE
+*removes* emulated cycles rather than emulating them faster.
+
+- Compile-time optional: `-DM68K_TB_HLE=0` removes it entirely.
+- Runtime A/B via the uart `B` command; the `P` profiler dumps a TBHITS histogram.
+- Hooked in both `m68k_step` (interpreter + JIT cold fallback) and
+  `m68k_jit_aline_trap` (JIT-compiled blocks), so it applies in both engines.
+- Verified framebuffer-identical to the pure-ROM path on the host (`--interp`
+  and `--jit`, and over 100 M cycles of a Missile Command snapshot).
+
 ## E-ink display
 
 The panel is an **ED047TC1-class 960×540** module. It is driven **directly**,
@@ -27,14 +83,35 @@ select, latched with SDLE), and the gate (row) driver is **bit-banged** (GDSP
 start pulse, GDCK clock). Power is two GPIOs (PWR + the boost-converter enable
 BST_EN). There is no PMIC to program and no MCU output-enable (tied on the PCB).
 
-- `main/epd_panel.{c,h}` — the low-level panel: i80 setup, power sequencing,
+- `main/msg_panel.{c,h}` — the low-level panel: i80 setup, power sequencing,
   the bit-banged gate, and per-row 2-bit drive codes (NOP / drive-black /
   drive-white). Grayscale and anti-ghosting are done in software by sending a
   row across several "fields". **This driver is closed and not included in the
   repo — see [`GET_EPD.md`](GET_EPD.md) for the API contract and how to obtain
   it.** The build needs it present in `main/`.
-- `main/eink.{c,h}` — the core-1 drawing thread. **Also closed and not in the
-  repo — see [`GET_EPD.md`](GET_EPD.md).**
+- `main/msg.{c,h}` — the core-1 drawing thread (`msg_start`). **Also closed and
+  not in the repo — see [`GET_EPD.md`](GET_EPD.md).**
+
+> These files were `epd_panel.{c,h}` / `eink.{c,h}` before commit `8c5e0ab`,
+> which renamed the default driver to `msg` (`eink_start`→`msg_start`,
+> `eink_request_global_refresh`→`msg_request_refresh`). The driver's field
+> buffers are **PSRAM-resident** (`heap_caps_calloc(MALLOC_CAP_SPIRAM)`) with a
+> panel-oriented, point-to-point layout: each frame touches only the *changed
+> columns*, so PSRAM-bus traffic stays low and the internal SRAM is freed for a
+> bigger JIT L1 (see *Optimizations* below).
+
+### FastEPD (alternative driver)
+
+[bitbank2/FastEPD](https://github.com/bitbank2/FastEPD) — which has native
+M5Stack PaperS3 support (`BB_PANEL_M5PAPERS3`) — is wired in as an **optional**
+driver behind `-DBOARD_USE_FASTEPD=1` (glue in `main/eink_fastepd.cpp`, the only
+C++ TU). It is **not** the default: FastEPD's full-panel PSRAM-resident diff is
+~50 ms/update (~10–12 fps) with a deeper emulator PSRAM throttle, heavier than
+the custom 1bpp `msg` driver for this workload. The submodule
+(`third_party/FastEPD`) is forked to `JIT2Holidays/FastEPD@papers3`, whose only
+change moves FastEPD's i80 dummy-DC pin off GPIO47 (this board's SD chip-select)
+to GPIO49. When `BOARD_USE_FASTEPD` is off the glue is an empty TU and the
+linker GCs FastEPD out of the image, so the default build is unaffected.
 
 Boot sequence:
 
@@ -76,8 +153,8 @@ Copy the ROM/disks from the repo's `roms/` directory onto the card.
 
 ## Build & flash
 
-First obtain the closed panel driver (`main/epd_panel.{c,h}`) — see
-[`GET_EPD.md`](GET_EPD.md). The build will not link without it. Then:
+First obtain the closed panel driver (`main/msg_panel.{c,h}` + `main/msg.{c,h}`)
+— see [`GET_EPD.md`](GET_EPD.md). The build will not link without them. Then:
 
 ```sh
 source scripts/idf_env.sh          # ESP-IDF v6.0.1
@@ -142,7 +219,10 @@ Compile-time defines (`-D…` or edit `app_main.c` / `board_papers3.h`):
 | `BOARD_EINK_X` / `BOARD_EINK_Y` | `15` / `98` | Top-left of the 512×342 guest screen in the visible (portrait) canvas |
 | `BOARD_BAT_ADC_GPIO` / `BOARD_CHG_STAT_GPIO` | `3` / `4` | Battery ADC pin / charger-status pin |
 | `BOARD_RAM_MB` | `4` | Guest RAM (Mac Plus max 4 MB; allocated from PSRAM) |
-| `BOARD_JIT_ARENA_KB` | `96` | IRAM JIT code-cache size (JIT only). ~192 KB is the IRAM-EXEC ceiling. |
+| `BOARD_USE_FASTEPD` | `0` | `1` = use the FastEPD driver instead of the default `msg` driver (see *FastEPD* above) |
+| `BOARD_EINK_HOLD_DRIVE` | `0` | `1` = experimental continuous BB/WW hold-drive (steady ~33 fps); `0` = drive-then-NOP, idle on a static screen |
+| `M68K_TB_HLE` | `1` | `1` = Toolbox/OS A-line trap HLE (`core/tb_traps.c`); `-DM68K_TB_HLE=0` removes it entirely. Runtime A/B via the uart `B` command. |
+| `BOARD_JIT_ARENA_KB` | `60` | IRAM JIT code-cache *cap* (JIT only). The arena is adaptively sized down to the largest contiguous free EXEC block (≈172 KB once the e-ink buffers are in PSRAM → a ~128 KB arena; margin `BOARD_JIT_ARENA_MARGIN_KB`, default 40). |
 | `BOARD_JIT_EVICT` | `1` (LRU) | Code-cache eviction: 0=bump, 1=LRU, 2=FIFO, 3=random (JIT only) |
 | `BOARD_JIT_HOT_THRESHOLD` | `8` | Hotspot gate: interpret a block until its entry pc is seen this many times, then JIT it (JIT only). |
 | `BOARD_HD_INSERT_CYCLE` | `100M` | Cycles after reset to insert drive 2 |
@@ -156,22 +236,26 @@ override the source default — pass `-DBOARD_USE_JIT=…` explicitly, or delete
 ```
 boards/papers3/
   CMakeLists.txt            top-level IDF project (applies -O3 to main)
-  GET_EPD.md                how to obtain the closed epd_panel.{c,h} driver
+  GET_EPD.md                how to obtain the closed msg_panel.{c,h}/msg.{c,h} driver
   sdkconfig.defaults        PSRAM, 240 MHz, FAT-LFN, watchdogs off, memprot off
   partitions.csv            4 MB factory app (16 MB flash)
   main/
-    app_main.c              SD mount -> ROM load -> attach disks -> eink -> run loop
+    app_main.c              SD mount -> ROM load -> attach disks -> msg -> run loop;
+                            adaptive JIT arena, PC/trap profiler, TBHITS dump
     sd_disk.{c,h}           FAT32 mount + SD-streaming sony_disk_backend
     board_papers3.h         SD + e-ink + battery pin maps, layout, blob paths
-    eink.{c,h}              core-1 e-ink thread — NOT in repo, see GET_EPD.md
-    epd_panel.{c,h}         low-level ED047TC1 driver — NOT in repo, see GET_EPD.md
+    msg.{c,h}               core-1 e-ink thread (msg_start) — NOT in repo, see GET_EPD.md
+    msg_panel.{c,h}         low-level ED047TC1 driver — NOT in repo, see GET_EPD.md
+    eink_fastepd.{cpp,h}    optional FastEPD glue (-DBOARD_USE_FASTEPD=1)
     battery.{c,h}           battery voltage (ADC) + charge status (GPIO)
     touch.{c,h}             GT911 capacitive touch -> Mac mouse (track-pad + button circle)
-    uart_ctl.{c,h}          USB-Serial-JTAG remote control (screen dump + input)
+    uart_ctl.{c,h}          USB-Serial-JTAG remote control (screen dump + input +
+                            't'/'g' JIT tuning, 'P' profiler, 'B' Toolbox-HLE A/B)
     idf_component.yml       managed dep: espressif/esp_jpeg (splash decode)
   components/mac68k/
-    CMakeLists.txt          full Mac core + JIT (references repo core/ & jit/), -O3
-    mac68k_target.c         IRAM arena + CALL0/windowed entry bridge
+    CMakeLists.txt          full Mac core + JIT (references repo core/ & jit/, incl.
+                            core/tb_traps.c Toolbox-HLE), -O3
+    mac68k_target.c         IRAM arena + L2 byte-cache + CALL0/windowed entry bridge
     jit_trampolines.S       m68k_step CALL0<->windowed shim
 ```
 
@@ -231,18 +315,26 @@ shares the emitter's assumptions and so can't catch encoding/ABI bugs):**
    wasn't the boot bottleneck, but it's correct and cheap.)
 
 7. **`jit/dispatcher.{c,h}` — hotspot gate (`compile_threshold`).** The
-   board's 96 KB IRAM code cache can't hold the System/Finder working set,
-   so the boot streamed run-once code through compile→evict→recompile at a
-   ~100% miss rate (0.4 MHz). The gate interprets a block until its entry pc
-   is seen N (=`BOARD_JIT_HOT_THRESHOLD`, 8) times, only then JITs it — so
-   run-once code is interpreted (~1.75 MHz, ~4× faster) and only genuine
+   board's IRAM code cache (96 KB then, 128 KB now) can't hold the System/Finder
+   working set, so without the gate the boot streamed run-once code through
+   compile→evict→recompile at a ~100% miss rate (0.4 MHz). The gate interprets a
+   block until its entry pc is seen N (=`BOARD_JIT_HOT_THRESHOLD`, 8) times, only
+   then JITs it — so run-once code is interpreted (~4× faster) and only genuine
    hot loops compile. Off by default (threshold 0) so the host is unchanged.
-   A ~2 MB PSRAM counter map (collision-free over the 4 MB RAM pc-space)
-   backs it; too small a map saturates and disables the gate.
+   A ~1 MB PSRAM counter map (collision-free over the 4 MB RAM pc-space) backs
+   it; too small a map saturates and disables the gate. (The later `f686b78` L2
+   byte-cache made the re-fetch a cheap rehydrate instead of a recompile — see
+   *Performance & on-silicon optimizations* above.)
 
 Validated end-to-end under qemu-system-xtensa (`SELFTEST: PASS`) and on real
-PaperS3 hardware (boots System 6.0.5 from SD; cold-boot throughput 0.4 → 1.75
-MHz with the gate; hot loops run 8–14 MHz, faster than a real 7.83 MHz Mac
-Plus). A residual boot phase whose hot working set exceeds even the 192 KB
-IRAM ceiling still recompiles — fundamental to the executable-memory budget,
-not a bug.
+PaperS3 hardware (boots System 6.0.5 from SD to the Finder desktop). The hotspot
+gate was the first-cut fix for the working-set overflow; the later PSRAM **L2
+byte-cache** (`f686b78` — evicted blocks rehydrate instead of recompiling), the
+**shared literal table** (`8d3486a` — ~2× smaller blocks), the **reset-storm
+fix** (no more pathological full-wipe loops on un-emittable blocks), and the
+**128 KB adaptive arena** turned the cold boot from ~10 min into ~80–110 s and
+lifted steady-state to **~16.9 MHz** (vs ~10.3 MHz interp). See *Performance &
+on-silicon optimizations* above. A guest whose hot working set still exceeds the
+L1 arena (e.g. Missile Command's load phases) stays partly interpreter-bound —
+fundamental to the executable-memory budget, where the Toolbox-trap HLE is the
+dominant lever.
