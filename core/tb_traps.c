@@ -42,6 +42,38 @@ static bool tb_EmptyRgn(m68k_cpu *cpu) {
     return true;
 }
 
+/* ---- QuickDraw: PtInRgn (Toolbox $A8E8) --------------------------------
+ *   FUNCTION PtInRgn(pt: Point; rgn: RgnHandle): BOOLEAN;
+ * Pascal stack on entry (args pushed left-to-right after the result slot):
+ *   (A7)+0 : rgn      4-byte RgnHandle   (last pushed → top of stack)
+ *   (A7)+4 : pt       4-byte Point       (v in high word, h in low word)
+ *   (A7)+8 : result   2-byte caller result slot (Boolean in its high byte)
+ * For a rectangular region (rgnSize == 10) membership is just pt-in-bbox. A
+ * non-rectangular region carries a scan-line list we don't decode here, so we
+ * return false and let the generic dispatch run the ROM handler (which scans).
+ */
+static bool tb_PtInRgn(m68k_cpu *cpu) {
+    mac_mem *m = cpu->mem;
+    u32 sp  = cpu->a[7];
+    u32 rh  = mac_read32(m, sp);              /* RgnHandle (top of stack)    */
+    u32 pt  = mac_read32(m, sp + 4);          /* Point: v<<16 | h            */
+    if (!rh) return false;                    /* NIL — let the ROM complain  */
+    u32 rp  = A24(mac_read32(m, A24(rh)));    /* deref handle -> region ptr  */
+    if (!rp) return false;
+    if (mac_read16(m, rp) != 10) return false; /* rgnSize != 10 → non-rect    */
+    i16 v = (i16)(pt >> 16);                  /* Point.v (vertical)          */
+    i16 h = (i16)(pt & 0xFFFFu);              /* Point.h (horizontal)        */
+    i16 top    = (i16)mac_read16(m, rp + 2);
+    i16 left   = (i16)mac_read16(m, rp + 4);
+    i16 bottom = (i16)mac_read16(m, rp + 6);
+    i16 right  = (i16)mac_read16(m, rp + 8);
+    u8 inside = (v >= top && v < bottom && h >= left && h < right) ? 1u : 0u;
+    cpu->a[7] = sp + 8;                        /* pop pt + rgn (8 bytes)      */
+    mac_write8(m, cpu->a[7], inside);          /* Boolean in the result slot  */
+    g_tb_hits[TB_PtInRgn]++;
+    return true;
+}
+
 /* ---- Memory Manager: HLock / HUnlock (OS $A029 / $A02A) -----------------
  *   PROCEDURE HLock(h: Handle);  /  PROCEDURE HUnlock(h: Handle);
  * OS register convention: handle in A0, result (error) in D0, condition codes
@@ -97,14 +129,27 @@ static bool tb_dispatch_toolbox(m68k_cpu *cpu, u16 trap) {
 
 bool tb_dispatch(m68k_cpu *cpu, u16 trap) {
     if (!g_tb_enable) return false;
+
+    /* Toolbox traps (bit 11 set), non-auto-pop (bit 10 clear): try a native
+     * fast-path handler first; on a miss (NIL handle, non-rect region, …) fall
+     * through to the generic dispatch, which STILL skips the ROM dispatcher and
+     * runs the real handler — so a miss never costs the slow interpreted path. */
+    if ((trap & 0x0800u) && !(trap & 0x0400u)) {
+        switch (trap) {
+            case 0xA8E2: if (tb_EmptyRgn(cpu)) return true; break;
+            case 0xA8E8: if (tb_PtInRgn(cpu))  return true; break;
+            default: break;
+        }
+        return tb_dispatch_toolbox(cpu, trap);
+    }
+
+    /* OS traps (bit 11 clear): a few native register-convention handlers; a miss
+     * (NIL handle) falls through to the ROM OS dispatcher (JSR + D0/CCR). */
     switch (trap) {
-        case 0xA8E2: return tb_EmptyRgn(cpu);
         case 0xA029: return tb_HLock(cpu);
         case 0xA02A: return tb_HUnlock(cpu);
         default: break;
     }
-    if ((trap & 0x0800u) && !(trap & 0x0400u))   /* Toolbox, non-auto-pop */
-        return tb_dispatch_toolbox(cpu, trap);
     return false;                                /* OS / auto-pop → ROM path */
 }
 

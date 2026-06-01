@@ -42,7 +42,7 @@ extern bool g_tb_enable;
 
 /* Per-trap hit counters (diagnostic): g_tb_hits[k] is how many times the kth
  * implemented trap was served natively. Indexed by TB_* below. */
-enum { TB_EmptyRgn, TB_HLock, TB_HUnlock, TB_Dispatch, TB_NTRAPS };
+enum { TB_EmptyRgn, TB_PtInRgn, TB_HLock, TB_HUnlock, TB_Dispatch, TB_NTRAPS };
 extern u32 g_tb_hits[TB_NTRAPS];
 
 /* Try to serve trap `trap` (the full 0xAxxx word) natively. Returns true if

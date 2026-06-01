@@ -300,9 +300,10 @@ void board_prof_dump(void) {
         s_traphist[bi] = 0;
     }
 #if M68K_TB_HLE
-    printf("TBHITS enable=%d EmptyRgn=%u HLock=%u HUnlock=%u\n",
+    printf("TBHITS enable=%d EmptyRgn=%u PtInRgn=%u HLock=%u HUnlock=%u Dispatch=%u\n",
            (int)g_tb_enable, (unsigned)g_tb_hits[TB_EmptyRgn],
-           (unsigned)g_tb_hits[TB_HLock], (unsigned)g_tb_hits[TB_HUnlock]);
+           (unsigned)g_tb_hits[TB_PtInRgn], (unsigned)g_tb_hits[TB_HLock],
+           (unsigned)g_tb_hits[TB_HUnlock], (unsigned)g_tb_hits[TB_Dispatch]);
 #endif
     printf(":PCEND\n");
 }

@@ -1166,6 +1166,9 @@ int main(int argc, char **argv) {
         "elapsed=%.0fus throughput=%.2fMHz\n",
         use_jit ? "JIT" : "interp", cpu.halted, cpu.exit_code, cpu.pc,
         (unsigned long long)cpu.cycles, us, mhz);
+    { extern unsigned int g_tb_hits[]; fprintf(stderr,
+        "[host] TBHITS EmptyRgn=%u PtInRgn=%u HLock=%u HUnlock=%u Dispatch=%u\n",
+        g_tb_hits[0], g_tb_hits[1], g_tb_hits[2], g_tb_hits[3], g_tb_hits[4]); }
     if (use_jit) {
         fprintf(stderr,
             "[host] blocks=%llu/%llu inline_ops=%llu helper_ops=%llu "
