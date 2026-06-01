@@ -23,4 +23,9 @@ void touch_start(void);
  * emulator thread (e.g. once per run-loop chunk). */
 void touch_apply_mouse(struct mac_mem *m);
 
+/* Set the cursor position + button from an external driver (serial uart_ctl
+ * scripting). Writes the shared trackpad state so the position sticks across
+ * touch_apply_mouse calls. */
+void touch_set_cursor(int x, int y, bool button_down);
+
 #endif /* TOUCH_H */

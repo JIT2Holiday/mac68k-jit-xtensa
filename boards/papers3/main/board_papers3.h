@@ -134,9 +134,10 @@
 #ifndef BOARD_TOUCH_FLIP_Y
 #define BOARD_TOUCH_FLIP_Y 1
 #endif
-/* Track-pad sensitivity: Mac-cursor pixels per touch pixel, ×10 (15 = 1.5×). */
+/* Track-pad sensitivity: Mac-cursor pixels per touch pixel, ×10 (7 = 0.7×).
+ * Reduced to ~50% of the previous 1.5× for finer cursor control. */
 #ifndef BOARD_TOUCH_SENS_X10
-#define BOARD_TOUCH_SENS_X10 15
+#define BOARD_TOUCH_SENS_X10 7
 #endif
 /* Mouse-button circle in the visible canvas (bottom-left, just above the
  * status bar). Tangent to the left edge by default. */

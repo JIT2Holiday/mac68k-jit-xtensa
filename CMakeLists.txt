@@ -18,6 +18,7 @@ add_compile_definitions(DEBUG=1)
 # Portable emulator core: 68000 interpreter + Mac memory/peripherals.
 add_library(mac68k_core STATIC
     core/m68k_interp.c
+    core/tb_traps.c
     core/mac_mem.c
     core/mac_iwm.c
     core/mac_input.c

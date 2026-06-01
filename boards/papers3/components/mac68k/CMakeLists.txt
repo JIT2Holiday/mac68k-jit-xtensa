@@ -10,6 +10,7 @@ get_filename_component(MAC68K_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOL
 idf_component_register(
     SRCS
         "${MAC68K_ROOT}/core/m68k_interp.c"
+        "${MAC68K_ROOT}/core/tb_traps.c"
         "${MAC68K_ROOT}/core/mac_mem.c"
         "${MAC68K_ROOT}/core/mac_iwm.c"
         "${MAC68K_ROOT}/core/mac_input.c"
@@ -44,6 +45,18 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -O3)
 
 # Populate the dispatcher's stats counters (app_main reads arena_cap etc.).
 target_compile_definitions(${COMPONENT_LIB} PRIVATE DEBUG=1)
+
+# Forward BOARD_USE_JIT (set via `idf.py -DBOARD_USE_JIT=1`) into THIS component.
+# main/CMakeLists.txt forwards the BOARD_* vars only to the main component, so
+# without this the portable core (core/m68k_interp.c) never sees BOARD_USE_JIT.
+# It needs it so M68K_HOT_INTERP (m68k_types.h) drops the interpreter's
+# m68k_step from IRAM in JIT builds — m68k_step is only the cold hotspot-gate /
+# fallback path there, and freeing that IRAM is what lets the JIT's EXEC arena
+# (MALLOC_CAP_EXEC) allocate. The shared mac_read*/mac_write*/mem_ptr stay in
+# IRAM (M68K_HOT) because the JIT-emitted helpers call them.
+if(DEFINED BOARD_USE_JIT)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE BOARD_USE_JIT=${BOARD_USE_JIT})
+endif()
 
 # Compile-time default for m68k_dispatcher_init(); app_main uses
 # m68k_dispatcher_init_ex() with BOARD_JIT_ARENA_KB so this is just a floor.

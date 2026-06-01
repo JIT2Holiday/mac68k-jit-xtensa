@@ -15,6 +15,7 @@
 
 #include "m68k_interp.h"
 #include "mac_mem.h"
+#include "tb_traps.h"
 #include "sony.h"
 #include <stdio.h>
 #include <string.h>
@@ -1119,6 +1120,14 @@ void m68k_jit_move_anpi_to_sr(m68k_cpu *cpu) {
  * Note: skips the m68k_trap_hook call. Trace mode (MAC68K_TRACE_FROM/
  * _TO) won't see line-A traces under --jit; use --interp if needed. */
 void m68k_jit_aline_trap(m68k_cpu *cpu) {
+    /* cpu->pc was set by emit_advance_flush to the faulting op_pc. Try native
+     * HLE first (same path as the interpreter's 1010 case): read the trap word,
+     * advance pc past it, dispatch. On a miss, restore pc and raise the ROM
+     * exception. Keeps the JIT-compiled-block trap path in sync with interp. */
+    u16 trap = mac_read16(cpu->mem, cpu->pc);
+    cpu->pc += 2;
+    if (tb_dispatch(cpu, trap)) return;
+    cpu->pc -= 2;
     m68k_exception(cpu, 10);
 }
 
@@ -1264,7 +1273,7 @@ void m68k_jit_move_l_postinc_to_dn_mmio(m68k_cpu *cpu) {
     m68k_set_ccr(cpu, ccr);
 }
 
-M68K_HOT void m68k_step(m68k_cpu *cpu) {
+M68K_HOT_INTERP void m68k_step(m68k_cpu *cpu) {
     /* Once the CPU has halted (e.g. the guest wrote the debug exit port),
      * further steps are no-ops. */
     if (cpu->halted) return;
@@ -1984,6 +1993,10 @@ M68K_HOT void m68k_step(m68k_cpu *cpu) {
     /* ---- 1010: line-A emulator (Macintosh Toolbox/OS traps) ---------- */
     case 0xA:
         if (m68k_trap_hook) m68k_trap_hook(cpu, op);
+        /* Native HLE of the hottest traps — skips the ROM dispatcher + ROM
+         * routine. cpu->pc is already past the trap word, so a handled trap
+         * just returns. Anything not implemented falls through to the ROM. */
+        if (tb_dispatch(cpu, op)) return;
         m68k_unimpl(cpu, op_pc, 10);   /* vector 10 @ 0x28 */
         return;
 

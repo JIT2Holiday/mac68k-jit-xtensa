@@ -17,6 +17,7 @@
 #include "m68k_cpu.h"
 #include "m68k_interp.h"
 #include "mac_mem.h"
+#include "tb_traps.h"   /* M68K_TB_HLE compile-time switch; tb HLE counters */
 #include "sony.h"
 #include "dispatcher.h"
 #include "codecache.h"
@@ -124,6 +125,19 @@ extern const u8 macplus_rom_end[]   asm("_binary_MacPlus_ROM_end");
 static mac_mem        s_mem;
 static m68k_cpu       s_cpu;
 static m68k_dispatcher s_disp;
+
+#if BOARD_USE_JIT
+/* Live JIT-tuning hooks for the uart_ctl `t`/`g` benchmark commands — set the
+ * hotness gate threshold / compile-budget token-div at runtime so a sweep can
+ * run in one boot (vs a reflash per value). Called from the run-loop thread
+ * (uart_ctl_poll), same core as the dispatcher, so no cross-core race. */
+void board_jit_set_threshold(unsigned n) {
+    m68k_dispatcher_set_compile_threshold(&s_disp, n);
+}
+void board_jit_set_budget(unsigned n) {
+    m68k_dispatcher_set_compile_budget(&s_disp, n);
+}
+#endif
 #if !BOARD_QEMU_SELFTEST
 static sd_disk        s_boot;     /* drive 1 */
 static sd_disk        s_hd;       /* drive 2 */
@@ -204,6 +218,93 @@ static void worst_sampler_start(void) {
                                         .name = "worstmhz" };
     if (esp_timer_create(&a, &s_worst_timer) == ESP_OK)
         esp_timer_start_periodic(s_worst_timer, WORST_SAMPLE_US);
+}
+
+/* --- statistical PC profiler (on-demand, uart_ctl `P` command) ----------
+ * A 2 kHz esp_timer samples the guest PC into an open-addressed histogram.
+ * Since Missile Command runs ~77% interpreted (s_cpu.pc advances per guest
+ * instruction in the interp), the samples concentrate on the hot interpreted
+ * loop — revealing the load-bearing code so it can be disassembled (via the
+ * `r` RAM-read command) and pattern-matched/patched. */
+/* Histograms live in PSRAM (allocated on first use) — at 2 kHz the PSRAM
+ * latency is irrelevant, and keeping them out of internal .bss preserves the
+ * scarce EXEC-capable SRAM for the JIT L1 arena. */
+#define PCHIST_N 4096u
+typedef struct { uint32_t pc, cnt; } pchist_ent;
+static pchist_ent *s_pchist;              /* PSRAM: PCHIST_N entries */
+static volatile uint32_t s_prof_samples;
+static esp_timer_handle_t s_prof_timer;
+
+/* Trap-word histogram: which Toolbox/OS A-line traps fire most. Counted via
+ * m68k_trap_hook (the interp's 1010 path) so we know which traps to HLE in the
+ * tb_ subsystem. Indexed by (trap & 0x0FFF); reported as 0xA000 | index. */
+static uint32_t *s_traphist;              /* PSRAM: 4096 entries */
+static volatile uint32_t s_trap_total;
+void board_trap_hist_hook(m68k_cpu *cpu, u16 trap) {
+    (void)cpu;
+    if (!s_traphist) return;
+    s_traphist[trap & 0x0FFFu]++;
+    s_trap_total++;
+}
+static void prof_sample_cb(void *arg) {
+    (void)arg;
+    if (!s_pchist) return;
+    uint32_t pc = s_cpu.pc;            /* cross-core read; benign tear */
+    uint32_t h = ((pc >> 1) * 2654435761u) >> 20;
+    for (uint32_t i = 0; i < PCHIST_N; i++) {
+        uint32_t j = (h + i) & (PCHIST_N - 1u);
+        if (s_pchist[j].cnt == 0) { s_pchist[j].pc = pc; s_pchist[j].cnt = 1; break; }
+        if (s_pchist[j].pc == pc)  { s_pchist[j].cnt++; break; }
+    }
+    s_prof_samples++;
+}
+void board_prof_start(void) {
+    if (!s_pchist)   s_pchist   = heap_caps_calloc(PCHIST_N, sizeof(pchist_ent), MALLOC_CAP_SPIRAM);
+    if (!s_traphist) s_traphist = heap_caps_calloc(4096, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    if (!s_pchist || !s_traphist) { printf("prof: PSRAM alloc failed\n"); return; }
+    memset(s_pchist, 0, PCHIST_N * sizeof(pchist_ent));
+    memset(s_traphist, 0, 4096 * sizeof(uint32_t));
+    s_prof_samples = 0; s_trap_total = 0;
+    extern void board_trap_hist_hook(m68k_cpu *, u16);
+    m68k_trap_hook = board_trap_hist_hook;   /* count traps via the 1010 path */
+    if (!s_prof_timer) {
+        const esp_timer_create_args_t a = { .callback = prof_sample_cb, .name = "pcprof" };
+        if (esp_timer_create(&a, &s_prof_timer) != ESP_OK) return;
+    }
+    esp_timer_start_periodic(s_prof_timer, 500);   /* 2 kHz */
+}
+void board_prof_dump(void) {
+    if (s_prof_timer) esp_timer_stop(s_prof_timer);
+    m68k_trap_hook = NULL;
+    if (!s_pchist || !s_traphist) { printf("prof: not started\n:PCEND\n"); return; }
+    /* Top 40 hot PCs. */
+    printf("PCPROF samples=%u\n", (unsigned)s_prof_samples);
+    for (int rank = 0; rank < 40; rank++) {
+        uint32_t best = 0, bi = PCHIST_N;
+        for (uint32_t i = 0; i < PCHIST_N; i++)
+            if (s_pchist[i].cnt > best) { best = s_pchist[i].cnt; bi = i; }
+        if (bi == PCHIST_N || best == 0) break;
+        double pct = s_prof_samples ? 100.0 * best / s_prof_samples : 0.0;
+        printf("  pc=0x%06" PRIX32 " cnt=%-6u %.1f%%\n", s_pchist[bi].pc, (unsigned)best, pct);
+        s_pchist[bi].cnt = 0;
+    }
+    /* Top 25 hot traps (by full 0xAxxx word). */
+    printf("TRAPS total=%u\n", (unsigned)s_trap_total);
+    for (int rank = 0; rank < 25; rank++) {
+        uint32_t best = 0, bi = 4096;
+        for (uint32_t i = 0; i < 4096; i++)
+            if (s_traphist[i] > best) { best = s_traphist[i]; bi = i; }
+        if (bi == 4096 || best == 0) break;
+        double pct = s_trap_total ? 100.0 * best / s_trap_total : 0.0;
+        printf("  trap=0x%04X cnt=%-7u %.1f%%\n", (unsigned)(0xA000u | bi), (unsigned)best, pct);
+        s_traphist[bi] = 0;
+    }
+#if M68K_TB_HLE
+    printf("TBHITS enable=%d EmptyRgn=%u HLock=%u HUnlock=%u\n",
+           (int)g_tb_enable, (unsigned)g_tb_hits[TB_EmptyRgn],
+           (unsigned)g_tb_hits[TB_HLock], (unsigned)g_tb_hits[TB_HUnlock]);
+#endif
+    printf(":PCEND\n");
 }
 
 /* --- qemu self-test ---------------------------------------------------
@@ -518,32 +619,70 @@ void app_main(void) {
     ESP_LOGI(TAG, "reset: PC=0x%06" PRIX32 " SSP=0x%06" PRIX32 "  engine=%s",
              s_cpu.pc, s_cpu.a[7], BOARD_USE_JIT ? "JIT" : "interp");
 
+    /* Bring up the e-ink panel on core 1 BEFORE the JIT engine init. Ordering is
+     * load-bearing: msg_start() shows the gray-scale splash, which transiently
+     * allocates ~1 MB of PSRAM (the RGB565 decode buffer + JPEG + field map) and
+     * FREES it before returning. The JIT's L2 code cache (~2 MB) + hotness map
+     * (~1 MB) are PSRAM too; if the JIT grabbed them first, the splash's 1 MB
+     * alloc failed and the panel cleared to white (no guest graphics). Running
+     * the splash first lets it use that PSRAM, free it, then the JIT reuses it.
+     * msg_start() blocks only until the splash is drawn; the framebuffer loop
+     * keeps running on the second core. (The JIT *arena* is internal EXEC SRAM,
+     * a different pool — see the EXEC-heap diagnostic in the JIT block below.) */
+#if defined(BOARD_USE_FASTEPD) && BOARD_USE_FASTEPD
+    /* Optional FastEPD driver (-DBOARD_USE_FASTEPD=1): FastEPD owns the i80 bus
+     * and renders the guest fb via its native partial/full updates. The legacy
+     * eink_task is not started, so there is no double bus claim. NOTE: heavier
+     * on the PSRAM bus than the default driver (full-panel diff) — see
+     * eink_fastepd.cpp / the migration notes. */
+    eink_fastepd_start(&s_mem, &s_cpu, BOARD_USE_JIT ? "JIT" : "INT");
+#elif !defined(BOARD_NO_EINK) || !BOARD_NO_EINK
+    msg_start(&s_mem, &s_cpu, BOARD_USE_JIT ? "JIT" : "INT");
+#endif
+
+    /* Touch -> Mac mouse: a GT911 polling task on core 1 maintains the cursor;
+     * we push it into the guest from this (CPU) thread below. */
+#if !defined(BOARD_NO_TOUCH) || !BOARD_NO_TOUCH
+    touch_start();
+#endif
+
 #if BOARD_USE_JIT
-    /* TODO(JIT-arena): the JIT build currently HALTS here — the 60 KB executable
-     * (MALLOC_CAP_EXEC) arena no longer fits. The ~129 KB all-internal e-ink
-     * state (.bss) + the IRAM-resident interp hot path (M68K_HOT) leave < 60 KB
-     * of contiguous EXEC-capable SRAM. The diagnostic below prints the exact
-     * largest/total EXEC free so the gap is measurable. Options, roughly in order
-     * of preference (none done yet — interp build is the working target for now):
-     *   1. De-IRAM the interp fallback in JIT builds: m68k_step is only a rare
-     *      fallback when the JIT is active, so it need not be M68K_HOT here — but
-     *      KEEP mac_read/write* in IRAM (the JIT helpers call them). Needs a
-     *      separate attr (e.g. M68K_HOT_INTERP) gated on BOARD_USE_JIT reaching
-     *      core/. Frees the most IRAM and keeps the 60 KB arena + its thin
-     *      JIT-worst > interp-worst margin (1.43 vs 1.27).
-     *   2. Shrink the e-ink internal .bss (guest-res buffers) to free DIRAM.
-     *   3. Shrink the arena (risks pushing JIT worst-case below interp — last
-     *      resort; re-verify the margin if taken).
-     *   4. On failure, fall back to the interp engine instead of halting. */
-    ESP_LOGI(TAG, "EXEC heap before JIT init: largest=%u total=%u (need %u)",
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT | MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT | MALLOC_CAP_INTERNAL),
-             (unsigned)(BOARD_JIT_ARENA_KB * 1024u));
-    if (!m68k_dispatcher_init_ex(&s_disp, &s_cpu,
-                                 BOARD_JIT_ARENA_KB, BOARD_JIT_EVICT)) {
-        ESP_LOGE(TAG, "JIT init failed (arena=%u KB) — is IRAM exhausted? "
-                 "see TODO(JIT-arena) above", BOARD_JIT_ARENA_KB);
-        goto park;
+    /* JIT engine init. The executable code-cache arena is MALLOC_CAP_EXEC
+     * internal SRAM; the de-IRAM of m68k_step (M68K_HOT_INTERP) freed enough
+     * IRAM for it. If the largest contiguous EXEC block is still < the arena,
+     * lower it with -DBOARD_JIT_ARENA_KB=<n>. The diagnostic prints the exact
+     * largest/total EXEC free so the gap is measurable. (e-ink ran above, so its
+     * transient PSRAM is already freed before the JIT takes L2/hotness PSRAM.) */
+    /* Size the L1 arena to (nearly) ALL the free EXEC-capable internal SRAM,
+     * leaving a margin for later runtime internal allocations (task stacks,
+     * USB/serial, logging). With the e-ink field buffers in PSRAM this is much
+     * larger than the old fixed 44 KB. BOARD_JIT_ARENA_KB is an upper CAP;
+     * BOARD_JIT_ARENA_MARGIN_KB is the internal-SRAM headroom kept free. */
+#ifndef BOARD_JIT_ARENA_MARGIN_KB
+#define BOARD_JIT_ARENA_MARGIN_KB 40u
+#endif
+    {
+        u32 exec_largest = heap_caps_get_largest_free_block(
+            MALLOC_CAP_EXEC | MALLOC_CAP_32BIT | MALLOC_CAP_INTERNAL);
+        u32 margin = BOARD_JIT_ARENA_MARGIN_KB * 1024u;
+        u32 want = (exec_largest > margin) ? (exec_largest - margin) : 0u;
+        u32 arena_kb = want / 1024u;
+        if (arena_kb > BOARD_JIT_ARENA_KB) arena_kb = BOARD_JIT_ARENA_KB;  /* cap   */
+        if (arena_kb < 32u) arena_kb = 32u;                               /* floor */
+        ESP_LOGI(TAG, "EXEC heap before JIT init: largest=%u total=%u -> arena=%u KB (margin %u KB)",
+                 (unsigned)exec_largest,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT | MALLOC_CAP_INTERNAL),
+                 (unsigned)arena_kb, (unsigned)BOARD_JIT_ARENA_MARGIN_KB);
+        /* Retry smaller if the first request can't be satisfied (fragmentation). */
+        while (arena_kb >= 32u &&
+               !m68k_dispatcher_init_ex(&s_disp, &s_cpu, arena_kb, BOARD_JIT_EVICT)) {
+            ESP_LOGW(TAG, "JIT arena %u KB alloc failed; retrying smaller", (unsigned)arena_kb);
+            arena_kb -= 8u;
+        }
+        if (arena_kb < 32u) {
+            ESP_LOGE(TAG, "JIT init failed — EXEC-internal SRAM exhausted");
+            goto park;
+        }
     }
     m68k_dispatcher_set_compile_threshold(&s_disp, BOARD_JIT_HOT_THRESHOLD);
     /* Speculative prefetch: after a demand compile, also compile (and publish
@@ -576,27 +715,6 @@ void app_main(void) {
              (unsigned)(s_disp.arena_cap / 1024), BOARD_JIT_EVICT,
              (unsigned)BOARD_JIT_HOT_THRESHOLD,
              (int)BOARD_JIT_PREFETCH, (int)BOARD_JIT_PREFETCH_DEPTH);
-#endif
-
-    /* Bring up the e-ink panel on core 1: it shows the gray-scale splash
-     * (reading the SD card before the guest does), then scans out the guest
-     * framebuffer with fast local refreshes. Blocks only until the splash is
-     * drawn; the framebuffer loop keeps running on the second core. */
-#if defined(BOARD_USE_FASTEPD) && BOARD_USE_FASTEPD
-    /* Optional FastEPD driver (-DBOARD_USE_FASTEPD=1): FastEPD owns the i80 bus
-     * and renders the guest fb via its native partial/full updates. The legacy
-     * eink_task is not started, so there is no double bus claim. NOTE: heavier
-     * on the PSRAM bus than the default driver (full-panel diff) — see
-     * eink_fastepd.cpp / the migration notes. */
-    eink_fastepd_start(&s_mem, &s_cpu, BOARD_USE_JIT ? "JIT" : "INT");
-#elif !defined(BOARD_NO_EINK) || !BOARD_NO_EINK
-    msg_start(&s_mem, &s_cpu, BOARD_USE_JIT ? "JIT" : "INT");
-#endif
-
-    /* Touch -> Mac mouse: a GT911 polling task on core 1 maintains the cursor;
-     * we push it into the guest from this (CPU) thread below. */
-#if !defined(BOARD_NO_TOUCH) || !BOARD_NO_TOUCH
-    touch_start();
 #endif
 
     /* Accurate worst-case throughput sampler (200 ms, preempting). */
@@ -698,6 +816,17 @@ void app_main(void) {
                      100.0*(g_prof_csetup-p_cs)/whz, 100.0*(g_prof_cemit-p_ce)/whz,
                      100.0*(g_prof_cfinal-p_cf)/whz);
             p_cs=g_prof_csetup; p_ce=g_prof_cemit; p_cf=g_prof_cfinal;
+            /* Per-path fallback breakdown — which interp path dominates:
+             * cold = hotness gate (4096-cyc batch), budget = token throttle
+             * (16384-cyc batch), fail = compile NULL (single-step). */
+            static u64 p_fbc, p_fbb, p_fbf;
+            ESP_LOGI(TAG, "   fb: cold %llu budget %llu fail %llu | gated %llu bypass %llu",
+                     (unsigned long long)(s_disp.fb_cold - p_fbc),
+                     (unsigned long long)(s_disp.fb_budget - p_fbb),
+                     (unsigned long long)(s_disp.fb_fail - p_fbf),
+                     (unsigned long long)(s_disp.hot_gated - p_gat),
+                     (unsigned long long)(s_disp.hot_bypass - p_byp));
+            p_fbc=s_disp.fb_cold; p_fbb=s_disp.fb_budget; p_fbf=s_disp.fb_fail;
             /* WORST-PERIOD tracker — boot time is dominated by the SLOWEST
              * windows; peak MHz is meaningless. Latch the lowest-MHz window's
              * full profile (after a short warm-up past the cold ROM phase) and

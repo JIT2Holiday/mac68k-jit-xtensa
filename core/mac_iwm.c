@@ -1,4 +1,4 @@
-/* IWM floppy controller + Apple 3.5" 800 KB GCR disk encoding, and the
+ /* IWM floppy controller + Apple 3.5" 800 KB GCR disk encoding, and the
  * Apple RTC serial chip.
  *
  * The IWM exposes 16 register addresses; each access toggles one control

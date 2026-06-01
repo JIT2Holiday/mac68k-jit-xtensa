@@ -648,9 +648,21 @@ static bool smc_flush(m68k_dispatcher *d) {
 static u32 lru_evict_cb(void *ctx) {
     m68k_dispatcher *d = (m68k_dispatcher *)ctx;
     PROF_T0();
-    /* O(1) victim: the LRU tail (coldest dispatcher entry). */
+    /* Victim = the LRU tail (coldest dispatcher entry). */
     m68k_block *coldest = d->lru_tail;
     if (!coldest) { PROF_ADD(prof_evict); return 0; }
+    /* Frequency-protected eviction: a workload whose hot core's reuse distance
+     * exceeds L1 (e.g. a game main loop > 44 KB) makes pure-recency LRU evict
+     * hot-core blocks the instant the cold tail is touched, then re-fault them
+     * — thrash. When evict_protect_hot is set, scan the K coldest blocks and
+     * evict the one with the FEWEST executions, so the cold tail is sacrificed
+     * before the proven-hot core. Falls back to the true LRU tail when the
+     * whole window is equally hot (L1 genuinely too small). O(K), K small. */
+    if (d->evict_protect_hot) {
+        u32 best = coldest->exec_count; int budget = d->evict_protect_hot;
+        for (m68k_block *b = coldest->lru_prev; b && budget > 0; b = b->lru_prev, budget--)
+            if (b->exec_count < best) { best = b->exec_count; coldest = b; }
+    }
     /* Unlink from its hash bucket. */
     m68k_block **pp = &d->buckets[bucket_of(coldest->pc_start)];
     while (*pp && *pp != coldest) pp = &(*pp)->hash_next;
@@ -664,7 +676,11 @@ static u32 lru_evict_cb(void *ctx) {
     u32 size = coldest->code_size;
     d->smc_invalidations++;
     d->lru_evictions++;
-    hotness_reset_range(d, coldest->pc_start, coldest->pc_end);
+    /* Re-interpret an evicted block (re-earn `threshold` passes) only when the
+     * runtime knob says so. ON throttles rehydrate churn during huge code
+     * bursts (boot); OFF lets a stable hot core rehydrate straight back. */
+    if (d->reset_hotness_on_evict)
+        hotness_reset_range(d, coldest->pc_start, coldest->pc_end);
     /* Do NOT drop the L2 byte copy — re-dispatch must rehydrate, not recompile. */
     m68k_block_free(coldest);
     codecache_free(&d->cc, offset, size);
@@ -712,6 +728,11 @@ bool m68k_dispatcher_init_ex(m68k_dispatcher *d, m68k_cpu *cpu,
     memset(d, 0, sizeof(*d));
     d->cpu = cpu;
     d->arena_cap = arena_kb * 1024u;
+    /* Eviction-policy defaults (runtime-tunable). reset-on-evict ON keeps the
+     * historical throttle; protect-hot OFF keeps pure LRU until a workload asks
+     * for it. See the field comments in dispatcher.h. */
+    d->reset_hotness_on_evict = (JIT_RESET_HOTNESS_ON_EVICT != 0);
+    d->evict_protect_hot = 0;
     mac_write_watch = smc_watch;
     mac_write_watch_ctx = d;
 #if defined(ESP_PLATFORM)
@@ -751,6 +772,52 @@ bool m68k_dispatcher_init(m68k_dispatcher *d, m68k_cpu *cpu) {
 }
 
 void m68k_dispatcher_shutdown(m68k_dispatcher *d) {
+#ifdef JIT_BLOCK_PROFILE
+    {
+        /* Working-set profile: walk all live blocks, sort by dispatcher-entry
+         * count, and report how many blocks / how many code bytes account for
+         * the bulk of executions. Tells whether the HOT inner working set fits
+         * a small L1 arena (pin/no-evict wins) or is itself larger than L1. */
+        u32 n = 0, cap = 4096;
+        m68k_block **arr = (m68k_block **)malloc(cap * sizeof(*arr));
+        u64 total_exec = 0; u64 total_bytes = 0;
+        for (u32 i = 0; arr && i < M68K_JIT_BLOCK_BUCKETS; i++)
+            for (m68k_block *b = d->buckets[i]; b; b = b->hash_next) {
+                if (n == cap) { cap *= 2; arr = (m68k_block **)realloc(arr, cap * sizeof(*arr)); if (!arr) break; }
+                arr[n++] = b; total_exec += b->exec_count; total_bytes += b->code_size;
+            }
+        /* insertion-ish sort by dbg_exec desc (n is small, ~hundreds). */
+        for (u32 i = 1; arr && i < n; i++) {
+            m68k_block *k = arr[i]; u32 j = i;
+            while (j && arr[j-1]->exec_count < k->exec_count) { arr[j] = arr[j-1]; j--; }
+            arr[j] = k;
+        }
+        fprintf(stderr, "[PROFILE] live_blocks=%u total_bytes=%llu total_exec=%llu\n",
+                n, (unsigned long long)total_bytes, (unsigned long long)total_exec);
+        const double pcts[] = {0.50, 0.80, 0.90, 0.95, 0.99, 1.00};
+        u32 pi = 0; u64 cum = 0, cumb = 0;
+        for (u32 i = 0; arr && i < n && pi < 6; i++) {
+            cum += arr[i]->exec_count; cumb += arr[i]->code_size;
+            while (pi < 6 && total_exec && (double)cum >= pcts[pi] * (double)total_exec) {
+                fprintf(stderr, "[PROFILE]  %3.0f%% of exec = top %u blocks = %llu bytes (%.0f KB)\n",
+                        pcts[pi]*100.0, i+1, (unsigned long long)cumb, cumb/1024.0);
+                pi++;
+            }
+        }
+        /* How much exec do the top blocks that fit in a 44 KB / 60 KB L1 cover? */
+        const u32 caps[] = {44*1024, 60*1024, 128*1024};
+        for (u32 c = 0; c < 3; c++) {
+            u64 fit_bytes = 0, fit_exec = 0; u32 fit_n = 0;
+            for (u32 i = 0; arr && i < n; i++) {
+                if (fit_bytes + arr[i]->code_size > caps[c]) continue;
+                fit_bytes += arr[i]->code_size; fit_exec += arr[i]->exec_count; fit_n++;
+            }
+            fprintf(stderr, "[PROFILE]  top blocks fitting %uKB: %u blocks, %.0f%% of all exec\n",
+                    caps[c]/1024, fit_n, total_exec ? 100.0*fit_exec/total_exec : 0.0);
+        }
+        free(arr);
+    }
+#endif
 #ifdef JIT_HELPER_HISTO
     {
         extern u32 m68k_helper_histo[65536];
@@ -1009,7 +1076,16 @@ static m68k_block *get_block_impl(m68k_dispatcher *d, u32 pc,
     m68k_block *b = NULL;
     if (!d->no_cache) { b = l2_rehydrate(d, pc); rehy = (b != NULL); }
     if (!b) b = m68k_compile_block(&d->cc, d->cpu, pc, helper_addr, d->cpu);
-    if (!b && !prefetching) {
+    /* A NULL from m68k_compile_block has two distinct causes:
+     *   (a) emit overflow / un-emittable block  -> g_compile_overflow = true.
+     *       The block CANNOT be compiled at any arena size; the dispatcher must
+     *       interp-fall-back for this PC. Wiping the cache would not help and
+     *       would loop forever on the same PC (the relocation "reset storm":
+     *       observed on silicon as repeated full wipes of a near-empty 43 KB
+     *       arena, all at the same pc). So DON'T wipe on overflow.
+     *   (b) codecache arena full -> g_compile_overflow = false. Wipe + retry. */
+    extern bool g_compile_overflow;
+    if (!b && !prefetching && !g_compile_overflow) {
         /* Arena full: wipe everything and retry once into a fresh
          * arena. Only on demand-driven calls — prefetch silently
          * gives up rather than risk evicting the block we just
@@ -1083,6 +1159,12 @@ static m68k_block *get_block(m68k_dispatcher *d, u32 pc) {
 void m68k_dispatcher_set_prefetch(m68k_dispatcher *d, u8 mode, u8 depth) {
     d->prefetch_mode = mode;
     d->prefetch_depth = depth ? depth : 2;
+}
+
+void m68k_dispatcher_set_evict_policy(m68k_dispatcher *d, int reset_hotness,
+                                      u8 protect_hot_window) {
+    d->reset_hotness_on_evict = (reset_hotness != 0);
+    d->evict_protect_hot = protect_hot_window;
 }
 
 void m68k_dispatcher_set_compile_budget(m68k_dispatcher *d, u32 token_div) {
@@ -1193,6 +1275,7 @@ void m68k_dispatcher_run_until(m68k_dispatcher *d, u64 until) {
                     if (tgt > until) tgt = until;
                     { PROF_T0(); m68k_run_until(cpu, tgt); PROF_ADD(prof_interp); }
                     d->interp_fallbacks++;
+                    d->fb_cold++;
                     prev = NULL;
                     continue;
                 }
@@ -1226,6 +1309,7 @@ void m68k_dispatcher_run_until(m68k_dispatcher *d, u64 until) {
                     if (tgt > until) tgt = until;
                     { PROF_T0(); m68k_run_until(cpu, tgt); PROF_ADD(prof_interp); }
                     d->interp_fallbacks++;
+                    d->fb_budget++;
                     prev = NULL;
                     continue;
                 }
@@ -1234,7 +1318,12 @@ void m68k_dispatcher_run_until(m68k_dispatcher *d, u64 until) {
             d->chain_misses++;
             if (d->arena_resets != resets_before ||
                 d->smc_invalidations != inv_before) prev = NULL;
-            if (prev && !d->no_cache) {
+            /* `b` may be NULL when the block could not be compiled (emit
+             * overflow / un-emittable op — the dispatcher will interp-step it
+             * just below). Guard the chain-link so we never deref a NULL block
+             * (pred_edge_set / b->entry_addr) — that was a LoadProhibited crash
+             * once the overflow path stopped wiping+retrying into a real block. */
+            if (prev && b && !d->no_cache) {
                 pred_edge_set(prev, b);   /* maintains the reverse-edge list */
                 prev->predicted_next_pc = pc;
                 /* M6.62 / M6.82 — pick the chain JX target along three tiers:
@@ -1280,6 +1369,7 @@ void m68k_dispatcher_run_until(m68k_dispatcher *d, u64 until) {
             /* Compilation failed outright — single-step the interpreter. */
             m68k_step(cpu);
             d->interp_fallbacks++;
+            d->fb_fail++;
             prev = NULL;
             continue;
         }
@@ -1349,6 +1439,7 @@ void m68k_dispatcher_run_until(m68k_dispatcher *d, u64 until) {
 #endif
         { PROF_T0(); enter_block(d, b, start_off); PROF_ADD(prof_exec); }
         d->blocks_executed++;
+        if (b->exec_count != 0xFFFFFFFFu) b->exec_count++;   /* saturating */
 
 #if JIT_DBG_TRACE
         /* Catch the block that first puts impossible bits into cpu->sr. */

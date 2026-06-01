@@ -1,5 +1,5 @@
 # ESP-IDF build artifacts
-/build/
+/build*/
 /sdkconfig
 /sdkconfig.old
 /dependencies.lock

@@ -2,7 +2,11 @@
 
 #include "uart_ctl.h"
 #include "mac_input.h"
+#include "tb_traps.h"   /* M68K_TB_HLE switch + g_tb_enable */
 #include "mac_mem.h"
+#include "touch.h"   /* touch_set_cursor() — serial mouse shares the trackpad
+                      * cursor state so injected positions stick (don't get
+                      * snapped back to centre by the touch task). */
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -67,10 +71,20 @@ static void sched(u64 cyc, u8 kind, i16 x, i16 y, u8 a, u8 b) {
 static const char B64[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/* Write with a finite timeout and report short writes. A full framebuffer dump
+ * is ~29 KB; if the host reader disconnects mid-dump, a portMAX_DELAY write
+ * would block the run-loop thread (which calls uart_ctl_poll) FOREVER once the
+ * USB-CDC TX buffer fills — the board appears to hang until a hard reset. With
+ * a bounded timeout the write returns short, and dump_fb aborts, so the
+ * emulator keeps running even if the reader went away. */
+static bool fb_write(const char *p, int n) {
+    int w = usb_serial_jtag_write_bytes(p, n, pdMS_TO_TICKS(200));
+    return w == n;
+}
 static void dump_fb(mac_mem *m) {
     char hdr[40];
     int hl = snprintf(hdr, sizeof hdr, "\nFB:%d,%d,%d\n", FB_W, FB_H, FB_BYTES);
-    usb_serial_jtag_write_bytes(hdr, hl, portMAX_DELAY);
+    if (!fb_write(hdr, hl)) return;
     u32 fb = m->fb_base, rs = m->ram_size;
     char buf[256]; int bl = 0;
     for (u32 i = 0; i < FB_BYTES; i += 3) {
@@ -81,10 +95,10 @@ static void dump_fb(mac_mem *m) {
         buf[bl++] = B64[((b0 & 3) << 4) | (b1 >> 4)];
         buf[bl++] = (i + 1 < FB_BYTES) ? B64[((b1 & 15) << 2) | (b2 >> 6)] : '=';
         buf[bl++] = (i + 2 < FB_BYTES) ? B64[b2 & 63] : '=';
-        if (bl >= 252) { usb_serial_jtag_write_bytes(buf, bl, portMAX_DELAY); bl = 0; }
+        if (bl >= 252) { if (!fb_write(buf, bl)) return; bl = 0; }
     }
-    if (bl) usb_serial_jtag_write_bytes(buf, bl, portMAX_DELAY);
-    usb_serial_jtag_write_bytes("\n:FBEND\n", 8, portMAX_DELAY);
+    if (bl) { if (!fb_write(buf, bl)) return; }
+    fb_write("\n:FBEND\n", 8);
 }
 
 static void exec_cmd(m68k_cpu *cpu, mac_mem *m, char *line) {
@@ -173,9 +187,9 @@ static void exec_cmd(m68k_cpu *cpu, mac_mem *m, char *line) {
         }
         printf(":RAMEND\n");
     } else if (sscanf(line, "m %d %d", &x, &y) == 2) {
-        mac_set_mouse(m, (i16)x, (i16)y, false);
+        touch_set_cursor(x, y, false);
     } else if (sscanf(line, "b %d %d %d", &x, &y, &a) == 3) {
-        mac_set_mouse(m, (i16)x, (i16)y, a != 0);
+        touch_set_cursor(x, y, a != 0);
     } else if (sscanf(line, "c %d %d", &x, &y) == 2) {
         sched(now,             0, x, y, 0, 1);
         sched(now + CLK_STEP,  0, x, y, 0, 0);
@@ -191,6 +205,29 @@ static void exec_cmd(m68k_cpu *cpu, mac_mem *m, char *line) {
     } else if (sscanf(line, "K %d", &a) == 1) {
         sched(now,            1, 0, 0, (u8)a, 1);
         sched(now + CLK_STEP, 1, 0, 0, (u8)a, 0);
+#if BOARD_USE_JIT
+    } else if (sscanf(line, "t %d", &a) == 1) {
+        /* Live-set the JIT hotness-gate threshold (0 = compile on first hit). */
+        extern void board_jit_set_threshold(unsigned);
+        board_jit_set_threshold((unsigned)(a < 0 ? 0 : a));
+        printf("threshold=%d\n", a);
+    } else if (sscanf(line, "g %d", &a) == 1) {
+        /* Live-set the JIT compile-budget token divisor (0 = no throttle). */
+        extern void board_jit_set_budget(unsigned);
+        board_jit_set_budget((unsigned)(a < 0 ? 0 : a));
+        printf("budget=%d\n", a);
+#endif
+    } else if (sscanf(line, "P %d", &a) == 1) {
+        /* Statistical PC profiler: `P 1` start, `P 0` stop + dump top PCs. */
+        extern void board_prof_start(void);
+        extern void board_prof_dump(void);
+        if (a) board_prof_start(); else board_prof_dump();
+#if M68K_TB_HLE
+    } else if (sscanf(line, "B %d", &a) == 1) {
+        /* Toggle Toolbox HLE (tb_traps) at runtime for A/B testing. */
+        g_tb_enable = (a != 0);
+        printf("tb_enable=%d\n", a != 0);
+#endif
     }
     printf("OK\n");
 }
@@ -201,7 +238,7 @@ void uart_ctl_poll(m68k_cpu *cpu, mac_mem *m) {
     for (int i = 0; i < s_nev; i++) {
         if (s_ev[i].cyc <= cpu->cycles) {
             if (s_ev[i].kind == 0)
-                mac_set_mouse(m, s_ev[i].x, s_ev[i].y, s_ev[i].b != 0);
+                touch_set_cursor(s_ev[i].x, s_ev[i].y, s_ev[i].b != 0);
             else
                 mac_key_event(m, s_ev[i].a, s_ev[i].b != 0);
         } else {

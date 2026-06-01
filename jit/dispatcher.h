@@ -45,6 +45,9 @@ typedef struct m68k_dispatcher {
     u64 prefetch_compiles;    /* M6.71 — blocks compiled via the static-successor prefetch path */
     u64 prefetch_hits;        /* of chain_misses, how many resolved to a block prefetch had already compiled */
     u64 interp_fallbacks;   /* ops run via m68k_step when compile failed */
+    u64 fb_cold;            /* fallbacks via the hotness gate (cold block)   */
+    u64 fb_budget;          /* fallbacks via the compile-token budget throttle */
+    u64 fb_fail;            /* fallbacks where get_block returned NULL (compile failed) */
     u64 arena_resets;
     u64 smc_invalidations;
     u64 lru_evictions;        /* subset of smc_invalidations bumped by LRU/FIFO
@@ -88,6 +91,19 @@ typedef struct m68k_dispatcher {
      *                    on linear-chain code. M6.72. */
     u8   prefetch_mode;
     u8   prefetch_depth;    /* CHAIN-mode follow depth (default 2). */
+
+    /* Eviction policy knobs (runtime-tunable for the board `t`/`h`/`p` cmds).
+     *  reset_hotness_on_evict — when an LRU-evicted block is dropped, zero its
+     *    hotness so it must re-earn `compile_threshold` interp passes before it
+     *    recompiles. ON (default) throttles L1<->L2 rehydrate churn during huge
+     *    code bursts (boot). OFF lets a hot block whose working set exceeds L1
+     *    rehydrate straight back (no re-interp) — better when the hot core is
+     *    stable but slightly larger than the arena (e.g. a game's main loop).
+     *  evict_protect_hot — when picking an LRU victim, skip blocks whose
+     *    hotness is still at/above threshold (the proven-hot core), so the cold
+     *    tail can't evict the hot inner loop. 0 disables (pure LRU). */
+    bool reset_hotness_on_evict;
+    u8   evict_protect_hot;
 
     /* Self-modifying-code tracking. The guest OS loads code segments into
      * RAM and reuses that RAM, so a cached block can outlive the code it
@@ -176,6 +192,12 @@ void m68k_dispatcher_set_prefetch(m68k_dispatcher *d, u8 mode, u8 depth);
  * overhead during code bursts so the worst-case throughput stays >= interp. */
 void m68k_dispatcher_set_compile_budget(m68k_dispatcher *d, u32 per_chunk);
 void m68k_dispatcher_shutdown(m68k_dispatcher *d);
+
+/* Eviction-policy knobs (see the struct fields). reset_hotness: 0/1 (re-earn
+ * the compile gate after an LRU eviction). protect_hot_window: 0 = pure LRU,
+ * else scan that many of the coldest blocks and evict the least-executed. */
+void m68k_dispatcher_set_evict_policy(m68k_dispatcher *d, int reset_hotness,
+                                      u8 protect_hot_window);
 
 /* Run compiled blocks until cpu->cycles >= until or the CPU halts. */
 void m68k_dispatcher_run_until(m68k_dispatcher *d, u64 until);

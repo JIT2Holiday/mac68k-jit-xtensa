@@ -370,6 +370,14 @@ static u8  *g_scratch;
 static u32  g_scratch_cap;
 static inline void sext_memo_invalidate(void) { g_sext_valid = false; }
 
+/* Set true by m68k_compile_block when it returns NULL because the block could
+ * NOT be emitted (emit overflow / unsupported op abort), as opposed to a
+ * codecache arena-full alloc failure. The dispatcher reads it to decide whether
+ * to wipe the cache (arena-full) or just interp-fall-back for this PC (overflow:
+ * wiping wouldn't help and would loop forever on the same un-emittable PC).
+ * Single-threaded compile, so a plain global is sufficient. */
+bool g_compile_overflow;
+
 /* Compile sub-profiler: where m68k_compile_block's host cycles go
  * (setup = decode+literal-fill+analysis+prologue; emit = the op body loop;
  * final = scratch->IRAM copy + finalize + block alloc). Read by the board
@@ -1864,6 +1872,8 @@ static u32 classify_op(u16 w) {
 
 m68k_block *m68k_compile_block(codecache *cc, m68k_cpu *cpu, u32 pc,
                                jit_helper_addr_fn helper_addr, void *user) {
+    extern bool g_compile_overflow;
+    g_compile_overflow = false;   /* set true below only on an emit-overflow NULL */
     /* 1. Walk the instruction stream to discover the block extent.
      *
      * Boot-ROM (PC >= MAC_ROM_BASE, or low-mem during the boot overlay)
@@ -1904,25 +1914,31 @@ m68k_block *m68k_compile_block(codecache *cc, m68k_cpu *cpu, u32 pc,
     }
     if (n_ops == 0) return NULL;
 
-    /* 2. Reserve a worst-case span from the codecache. */
-    /* Per-block pool now holds only ADDR_CPU_BASE (offset 0 — loaded by the
+    /* 2. Size a worst-case DRAM scratch span (NOT the IRAM arena — see below).
+     * Per-block pool now holds only ADDR_CPU_BASE (offset 0 — loaded by the
      * prologue before R_CPU is live, so it cannot come from cpu->jit_lit) and
      * LITERAL_BCC_PC (offset 4 — a per-block value). All other literals are
      * shared via cpu->jit_lit (see LIT_CPU_SHARED). */
     u32 lit_bytes = align_up_4(2u * 4u);
     u32 total = lit_bytes + PROLOGUE_EPILOGUE + n_ops * BYTES_PER_OP;
     total = align_up_4(total);
-    u8 *iram = codecache_alloc(cc, total);
-    if (!iram) return NULL;
-    /* Emit into a byte-writable DRAM scratch, then copy the finished block
-     * into the executable slot `iram` with 32-bit stores at the end. The
-     * codecache is IRAM on the ESP32-S3, where the 64 post-emit branch
-     * back-patches (base[...] = (u8)..) would fault on an 8-bit store. This
-     * is safe to relocate: the emitted code is PC-relative and the literal
-     * pool holds only external (base-independent) addresses. */
+    /* Emit into a byte-writable DRAM scratch, then copy the finished block into
+     * the executable IRAM slot with 32-bit stores at the end (IRAM is 32-bit-
+     * access-only on the ESP32-S3; the 64 post-emit branch back-patches would
+     * fault on an 8-bit store). This is safe to relocate: the emitted code is
+     * PC-relative and the literal pool holds only external (base-independent)
+     * addresses.
+     *
+     * M6.x (arena-fragmentation fix): the IRAM codecache_alloc is DEFERRED to
+     * AFTER emit (see step 4) so we reserve the block's ACTUAL size, not the
+     * worst-case n_ops*BYTES_PER_OP (~15 KB for a 64-op block). Worst-case
+     * reservation in the small on-board arena (~44 KB) made each block demand a
+     * huge contiguous span the LRU free-list could rarely satisfy, forcing a
+     * full free_all_blocks wipe per miss — the relocation-phase thrash. The
+     * scratch buffer still uses `total` as its upper bound (it's DRAM, cheap). */
     if (total > g_scratch_cap) {
         u8 *ns = (u8 *)realloc(g_scratch, total);
-        if (!ns) { codecache_free(cc, (u32)(iram - cc->base), total); return NULL; }
+        if (!ns) return NULL;
         g_scratch = ns;
         g_scratch_cap = total;
     }
@@ -12469,19 +12485,35 @@ m68k_block *m68k_compile_block(codecache *cc, m68k_cpu *cpu, u32 pc,
     xt_jx(&e, 0);
 
     if (e.overflow) {
-        codecache_free(cc, (u32)(iram - cc->base), total);
+        /* Emit overran the worst-case scratch bound (or an op deliberately
+         * aborted). The block simply cannot be emitted — the dispatcher must
+         * interp-fall-back for this PC, NOT wipe the code cache. Flag it so the
+         * dispatcher can tell this apart from a genuine arena-full alloc
+         * failure (wiping wouldn't help and would loop on the same PC forever —
+         * the relocation-phase "reset storm"). No IRAM was reserved yet (the
+         * codecache_alloc is deferred below), so nothing to free. */
+        g_compile_overflow = true;
         return NULL;
     }
     xt_flush_pending(&e);
     CG_LAP(cemit, _cgt);
 
     u32 actual = align_up_4(entry_off + e.len);
+    /* NOW reserve the block's ACTUAL size from the IRAM codecache — deferred
+     * from before emit (step 2). Reserving the real size (typically a few KB)
+     * instead of the worst-case n_ops*BYTES_PER_OP (~15 KB for a 64-op block)
+     * keeps each block's contiguous demand small, so the LRU free-list can
+     * satisfy it by evicting a cold block or two. The old worst-case reserve
+     * routinely exceeded any free span in the small on-board arena, forcing a
+     * full free_all_blocks wipe per miss (the relocation-phase thrash). */
+    u8 *iram = codecache_alloc(cc, actual);
+    if (!iram) return NULL;
     /* Relocate the finished block scratch -> executable slot, 32-bit stores
      * only (IRAM is 32-bit-access-only on the ESP32-S3). `actual` and the
      * scratch tail are 4-aligned/zero-padded by the clear above. */
     for (u32 i = 0; i < actual; i += 4) *(u32 *)(iram + i) = *(u32 *)(base + i);
     codecache_finalize(cc, iram + entry_off, e.len);
-    codecache_trim(cc, iram, actual, total);
+    /* No codecache_trim: we reserved exactly `actual`, so there is no tail. */
 
     m68k_block *b = m68k_block_alloc();
     if (!b) {

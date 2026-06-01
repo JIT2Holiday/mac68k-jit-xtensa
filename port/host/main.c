@@ -342,6 +342,20 @@ static void trace_trap_hook(m68k_cpu *cpu, u16 trap) {
         case 0xA8E0: name = "_OpenSelection"; break;
         case 0xA13D: name = "_LaunchControlPanel"; break;
         case 0xA88F: name = "_OSDispatch"; break;
+        case 0xA02F: name = "_PostEvent"; break;
+        case 0xA030: name = "_PPostEvent"; break;
+    }
+    /* For PostEvent/PPostEvent the event number is in d0.w (1=mouseDown,
+     * 2=mouseUp, 3=keyDown, ...). Decode it so we can see whether a mouseDown
+     * EVENT (not just the button level) is being posted during the click. */
+    if ((trap & 0xFBFF) == 0xA02F || (trap & 0xFBFF) == 0xA030) {
+        u16 evt = (u16)(cpu->d[0] & 0xFFFF);
+        const char *en = evt==1?"mouseDown":evt==2?"mouseUp":evt==3?"keyDown":
+                         evt==4?"keyUp":evt==5?"autoKey":evt==6?"updateEvt":
+                         evt==8?"activateEvt":"?";
+        fprintf(stderr, "[trap] cyc=%llu pc=%06X PostEvent evt=%u(%s) d0=%08X\n",
+                (unsigned long long)cpu->cycles, cpu->pc, evt, en, cpu->d[0]);
+        return;
     }
     fprintf(stderr, "[trap] cyc=%llu pc=%06X trap=%04X %s a0=%08X a7=%08X d0=%08X\n",
             (unsigned long long)cpu->cycles, cpu->pc, trap, name,
@@ -690,6 +704,10 @@ int main(int argc, char **argv) {
     u8  evict_mode = CC_MODE_BUMP;
     u8  prefetch_mode = PREFETCH_NONE;   /* M6.71 / M6.72 */
     u8  prefetch_depth = 0;              /* 0 → dispatcher default (2 for CHAIN) */
+    u32 hot_threshold = 0;               /* 0 → no hotness gate (compile on first hit) */
+    u32 compile_budget = 0;              /* 0 → no token throttle; else token_div */
+    int reset_hotness = -1;              /* -1 → dispatcher default; 0/1 override */
+    u32 protect_hot = 0;                 /* 0 → pure LRU; else protect-hot scan window */
 
     for (int i = 1; i < argc; i++) {
         if      (!strcmp(argv[i], "--interp")) use_jit = false;
@@ -741,6 +759,19 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--prefetch-depth") && i + 1 < argc) {
             prefetch_depth = (u8)strtoul(argv[++i], NULL, 0);
         }
+        else if (!strcmp(argv[i], "--threshold") && i + 1 < argc) {
+            hot_threshold = (u32)strtoul(argv[++i], NULL, 0);
+        }
+        else if (!strcmp(argv[i], "--compile-budget") && i + 1 < argc) {
+            compile_budget = (u32)strtoul(argv[++i], NULL, 0);
+        }
+        else if (!strcmp(argv[i], "--reset-hotness") && i + 1 < argc) {
+            reset_hotness = (int)strtol(argv[++i], NULL, 0);
+        }
+        else if (!strcmp(argv[i], "--protect-hot") && i + 1 < argc) {
+            protect_hot = (u32)strtoul(argv[++i], NULL, 0);
+        }
+        else if (!strcmp(argv[i], "--no-tb")) { extern bool g_tb_enable; g_tb_enable = false; }
         else if (argv[i][0] == '-') { usage(argv[0]); return 1; }
         else rom_path = argv[i];
     }
@@ -1099,6 +1130,11 @@ int main(int argc, char **argv) {
     }
     if (use_jit) {
         m68k_dispatcher_set_prefetch(&disp, prefetch_mode, prefetch_depth);
+        if (hot_threshold)  m68k_dispatcher_set_compile_threshold(&disp, hot_threshold);
+        if (compile_budget) m68k_dispatcher_set_compile_budget(&disp, compile_budget);
+        if (reset_hotness >= 0 || protect_hot)
+            m68k_dispatcher_set_evict_policy(&disp,
+                reset_hotness >= 0 ? reset_hotness : 1, (u8)protect_hot);
         const char *en = evict_mode == CC_MODE_LRU  ? "lru"
                        : evict_mode == CC_MODE_FIFO ? "fifo"
                                                     : "none";
@@ -1142,6 +1178,14 @@ int main(int argc, char **argv) {
             (unsigned long long)disp.chain_misses,
             (unsigned long long)disp.arena_resets,
             (unsigned long long)disp.smc_invalidations);
+        fprintf(stderr, "[host] fb: cold=%llu budget=%llu fail=%llu | hot_gated=%llu hot_bypass=%llu | l2_rehy=%llu lru_evict=%llu\n",
+            (unsigned long long)disp.fb_cold,
+            (unsigned long long)disp.fb_budget,
+            (unsigned long long)disp.fb_fail,
+            (unsigned long long)disp.hot_gated,
+            (unsigned long long)disp.hot_bypass,
+            (unsigned long long)disp.l2_rehydrates,
+            (unsigned long long)disp.lru_evictions);
         fprintf(stderr, "[host] interp_fallbacks=%llu  chain_cache_matches=%llu/%llu  "
             "prefetch_compiles=%llu/%llu  prefetch_hits=%llu\n",
             (unsigned long long)disp.interp_fallbacks,

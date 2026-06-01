@@ -118,6 +118,10 @@ typedef struct m68k_block {
     u32  n_ops;
     u8  *code;          /* literal pool + code, 4-byte aligned */
     u32  code_size;
+    u32  exec_count;    /* dispatcher entries — a cheap execution-frequency
+                         * signal for frequency-protected eviction (keep the
+                         * hot core, evict the cold tail) and host profiling.
+                         * Saturating u32: "very hot" is all eviction needs. */
     u32  entry_off;     /* offset of the first prologue instruction */
     void *entry_addr;   /* precomputed `code + entry_off`. Native chain
                          * epilogue (ESP32) does one l32i + jx instead of
